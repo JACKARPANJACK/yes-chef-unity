@@ -1,0 +1,80 @@
+name: Yes Chef WebGL Pages
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Assets/**'
+      - 'Packages/**'
+      - 'ProjectSettings/**'
+      - '.github/workflows/webgl-pages.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yes-chef-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Unity license configuration
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        run: |
+          if [ -z "$UNITY_EMAIL" ] || [ -z "$UNITY_PASSWORD" ] || { [ -z "$UNITY_LICENSE" ] && [ -z "$UNITY_SERIAL" ]; }; then
+            echo "::error::Configure the repository's Unity license secrets as described in Deployments/README.md."
+            exit 1
+          fi
+      - name: Build Yes Chef for WebGL
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        with:
+          targetPlatform: WebGL
+          buildName: YesChef
+          buildsPath: web-output
+          versioning: None
+      - name: Verify and stage the player
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t entries < <(find web-output -type f -name index.html)
+          test "${#entries[@]}" -eq 1
+          player="$(dirname "${entries[0]}")"
+          test -d "$player/Build"
+          test -n "$(find "$player/Build" -type f -name '*.loader.js' -print -quit)"
+          test -n "$(find "$player/Build" -type f -name '*.wasm*' -print -quit)"
+          if grep -q '{{{' "$player/index.html"; then
+            echo "::error::Unity template variables were not expanded."
+            exit 1
+          fi
+          mkdir -p pages
+          cp -a "$player/." pages/
+          touch pages/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: publish
