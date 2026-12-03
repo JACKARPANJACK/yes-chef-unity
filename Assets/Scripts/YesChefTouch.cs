@@ -36,6 +36,7 @@ namespace YesChef
         static readonly string[] IngredientsShort = { "VEG", "CHEESE", "MEAT" };
         static readonly Color[] IngredientInk = { new Color(.49f, .90f, .48f), Gold, Coral };
         Texture2D roundDisc;
+        readonly Texture2D[] padIcons = new Texture2D[8];
         GUIStyle touchLabel, touchFine, touchHeadline, touchModalBody, touchHint;
         internal bool CanChooseIngredient => player != null && Held == null &&
             Closest(player.transform.position, InteractionRadius) is FridgeStation;
@@ -204,6 +205,23 @@ namespace YesChef
                 }
             roundDisc.SetPixels32(pixels);
             roundDisc.Apply(false, true);
+            for (int i = 0; i < padIcons.Length; i++)
+            {
+                Vector2 forward = SectorVector(i), across = new Vector2(-forward.y, forward.x);
+                var icon = new Texture2D(32, 32, TextureFormat.RGBA32, false) { filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
+                var bitmap = new Color32[32 * 32];
+                for (int y = 0; y < 32; y++)
+                    for (int x = 0; x < 32; x++)
+                    {
+                        Vector2 uv = new Vector2(x - 15.5f, y - 15.5f) / 16f;
+                        float f = Vector2.Dot(uv, forward), a = Mathf.Abs(Vector2.Dot(uv, across));
+                        float signed = Mathf.Min(f + .38f, .72f - f, (.72f - f) * .63f - a);
+                        bitmap[y * 32 + x] = new Color32(255, 255, 255, (byte)(255 * Mathf.Clamp01(signed * 12f + .5f)));
+                    }
+                icon.SetPixels32(bitmap);
+                icon.Apply(false, true);
+                padIcons[i] = icon;
+            }
         }
 
         static void Block(Rect rect, Color color, Texture2D texture = null)
@@ -247,10 +265,7 @@ namespace YesChef
                 float size = i % 2 == 0 ? 44f : 26f;
                 Rect key = new Rect(at.x - size / 2f, at.y - size / 2f, size, size);
                 Block(key, padDirection == i ? Gold : Rim, roundDisc);
-                Matrix4x4 matrix = GUI.matrix;
-                GUIUtility.RotateAroundPivot(-45f * i, at);
-                InkLabel(key, ">", touchFine, padDirection == i ? Ink : Cool);
-                GUI.matrix = matrix;
+                Block(Inner(key, i % 2 == 0 ? 8f : 3f), padDirection == i ? Ink : Cool, padIcons[i]);
             }
             var core = new Rect(center.x - 34f, center.y - 34f, 68f, 68f);
             Block(core, new Color(.13f, .20f, .29f), roundDisc);
@@ -332,4 +347,3 @@ namespace YesChef
         }
     }
 }
-
