@@ -26,7 +26,8 @@ namespace YesChef
         int moveFinger = NoFinger, runFinger = NoFinger;
         int padDirection = -1;
         float actionQueuedUntil = -1f, actionFlashUntil = -1f;
-        Vector2 moveOrigin;
+        const float ThumbTravel = 39f;
+        Vector2 thumbOffset;
         static readonly Color Gold = new Color(1f, .78f, .36f);
         static readonly Color Ink = new Color(.055f, .07f, .095f, .96f);
         static readonly Color Rim = new Color(.23f, .29f, .37f, .95f);
@@ -101,6 +102,7 @@ namespace YesChef
         {
             moveFinger = runFinger = NoFinger;
             padDirection = -1;
+            thumbOffset = Vector2.zero;
             actionQueuedUntil = actionFlashUntil = -1f;
             if (player != null) { player.MobileMove = Vector2.zero; player.MobileSprint = false; }
         }
@@ -126,10 +128,12 @@ namespace YesChef
         void UpdateTouchInput()
         {
             Rect view = SafeView, pad = PadBounds(view);
+            Vector2 thumbTarget = Vector2.zero;
             if (Input.touchCount == 0)
             {
                 moveFinger = runFinger = NoFinger;
                 padDirection = -1;
+                UpdateThumb(Vector2.zero);
                 player.MobileMove = Vector2.zero;
                 player.MobileSprint = false;
                 return;
@@ -148,11 +152,8 @@ namespace YesChef
                 Vector2 point = PointOnScreen(touch);
                 if (touch.phase == TouchPhase.Began)
                 {
-                    if (moveFinger == NoFinger && pad.Contains(point))
-                    {
+                    if (moveFinger == NoFinger && (point - pad.center).sqrMagnitude <= pad.width * pad.width * .25f)
                         moveFinger = id;
-                        moveOrigin = pad.center;
-                    }
                     else if (runFinger == NoFinger && SprintBounds(view).Contains(point)) runFinger = id;
                     else if (ActionBounds(view).Contains(point))
                     {
@@ -168,13 +169,26 @@ namespace YesChef
                             if (PickBounds(view, j).Contains(point)) { TryTakeFromFridge((IngredientType)j); break; }
                     }
                 }
-                if (id == moveFinger) { moveSeen = true; padDirection = QuantizePad(point - moveOrigin, padDirection); }
+                if (id == moveFinger)
+                {
+                    moveSeen = true;
+                    Vector2 drag = point - pad.center;
+                    thumbTarget = Vector2.ClampMagnitude(drag, ThumbTravel);
+                    padDirection = QuantizePad(drag, padDirection);
+                }
                 if (id == runFinger) runSeen = true;
             }
             if (!moveSeen) { moveFinger = NoFinger; padDirection = -1; }
             if (!runSeen) runFinger = NoFinger;
+            UpdateThumb(thumbTarget);
             player.MobileMove = SectorVector(padDirection);
             player.MobileSprint = runSeen;
+        }
+
+        void UpdateThumb(Vector2 target)
+        {
+            // Input stops immediately; the visual knob springs home on release.
+            thumbOffset = moveFinger == NoFinger ? Vector2.MoveTowards(thumbOffset, target, 620f * Time.unscaledDeltaTime) : target;
         }
 
         internal void ResolveBufferedTouchAction()
@@ -267,9 +281,20 @@ namespace YesChef
                 Block(key, padDirection == i ? Gold : Rim, roundDisc);
                 Block(Inner(key, i % 2 == 0 ? 8f : 3f), padDirection == i ? Ink : Cool, padIcons[i]);
             }
-            var core = new Rect(center.x - 34f, center.y - 34f, 68f, 68f);
-            Block(core, new Color(.13f, .20f, .29f), roundDisc);
-            InkLabel(core, "MOVE", touchFine, Color.white);
+            var socket = new Rect(center.x - 37f, center.y - 37f, 74f, 74f);
+            Block(socket, Rim, roundDisc);
+            Block(Inner(socket, 3), Ink, roundDisc);
+            Vector2 cap = center + thumbOffset;
+            var thumb = new Rect(cap.x - 29f, cap.y - 29f, 58f, 58f);
+            var shadow = thumb;
+            shadow.y += 4f;
+            Block(shadow, new Color(0f, 0f, 0f, .78f), roundDisc);
+            bool dragging = moveFinger != NoFinger;
+            Block(thumb, dragging ? Gold : Cool, roundDisc);
+            Block(Inner(thumb, 4), new Color(.18f, .28f, .39f), roundDisc);
+            for (int y = -1; y <= 1; y++)
+                for (int x = -1; x <= 1; x++)
+                    Block(new Rect(cap.x + x * 8 - 2, cap.y + y * 8 - 2, 4, 4), dragging ? Gold : Cool, roundDisc);
             Rect run = SprintBounds(view);
             if (player.MobileSprint) { Block(run, Cool); InkLabel(run, "RUN", touchLabel, Ink); }
             else Plate(run, Cool, "RUN");

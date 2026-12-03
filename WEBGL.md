@@ -10,5 +10,5 @@
 
 ## Phone controls
 
-Play in landscape. The left V-pad snaps to eight directions. Start on the pad and slide your thumb to change direction. Hold **RUN** with the other thumb or tap the contextual action button to use a station. Ingredient buttons appear near the fridge when your hands are free. Matching order tickets highlight when you're holding a ready ingredient.
+Play in landscape. The left V-pad snaps to eight directions. Drag the center thumbstick to move; it returns to center when released. Hold **RUN** with the other thumb or tap the contextual action button to use a station. Ingredient buttons appear near the fridge when your hands are free. Matching order tickets highlight when you're holding a ready ingredient.
 

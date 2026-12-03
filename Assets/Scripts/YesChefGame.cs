@@ -399,26 +399,40 @@ namespace YesChef
             if (customerWindows[windowIndex] != null) customerWindows[windowIndex].SetCustomer(CustomerNames[profile], profile < 8 ? "ChibiCustomerRoster" : "ChibiCustomerRoster2", profile % 8);
         }
 
+        const float KitchenHalfWidth = 10.5f;
+        const float KitchenHalfDepth = 7.5f;
+        static readonly Vector3 FridgePosition = new Vector3(7.8f, .9f, 4.9f);
+        static readonly Vector3 ChopPosition = new Vector3(1.4f, .65f, 3.35f);
+        static readonly Vector3 StovePosition = new Vector3(1.4f, .65f, -.55f);
+
         void BuildKitchen()
         {
             gameCamera = Camera.main;
             if (gameCamera == null) { var go = new GameObject("Main Camera"); gameCamera = go.AddComponent<Camera>(); go.tag = "MainCamera"; }
             gameCamera.transform.position = new Vector3(0, 18, -8.5f); gameCamera.transform.LookAt(Vector3.zero); gameCamera.orthographic = true; gameCamera.backgroundColor = new Color(.025f, .035f, .055f); FitCamera();
-            CreatePrimitive("Floor", PrimitiveType.Cube, Vector3.zero, new Vector3(18, .3f, 13), new Color(.14f, .17f, .21f));
-            for (int x = -4; x <= 4; x++) for (int z = -3; z <= 2; z++)
-                CreatePrimitive("Floor Tile", PrimitiveType.Cube, new Vector3(x * 2f, .18f, z * 2f + .5f), new Vector3(1.92f, .04f, 1.92f), ((x + z) & 1) == 0 ? new Color(.23f, .28f, .33f) : new Color(.18f, .22f, .27f));
-            CreatePrimitive("North Wall", PrimitiveType.Cube, new Vector3(0, 1.2f, 6.5f), new Vector3(18.5f, 2.4f, .4f), new Color(.33f, .38f, .44f));
-            CreatePrimitive("South Wall", PrimitiveType.Cube, new Vector3(0, 1.2f, -6.5f), new Vector3(18.5f, 2.4f, .4f), new Color(.33f, .38f, .44f));
-            CreatePrimitive("East Wall", PrimitiveType.Cube, new Vector3(9, 1.2f, 0), new Vector3(.4f, 2.4f, 13), new Color(.33f, .38f, .44f));
-            CreatePrimitive("West Wall", PrimitiveType.Cube, new Vector3(-9, 1.2f, 0), new Vector3(.4f, 2.4f, 13), new Color(.33f, .38f, .44f));
+            float width = KitchenHalfWidth * 2, depth = KitchenHalfDepth * 2;
+            CreatePrimitive("Floor", PrimitiveType.Cube, Vector3.zero, new Vector3(width, .36f, depth), new Color(.14f, .17f, .21f));
+            const int columns = 9, rows = 7;
+            float tileWidth = width / columns, tileDepth = depth / rows;
+            for (int x = 0; x < columns; x++)
+                for (int z = 0; z < rows; z++)
+                    CreateDecoration("Floor Tile", PrimitiveType.Cube,
+                        new Vector3((x + .5f) * tileWidth - KitchenHalfWidth, .19f, (z + .5f) * tileDepth - KitchenHalfDepth),
+                        new Vector3(tileWidth - .08f, .04f, tileDepth - .08f),
+                        ((x + z) & 1) == 0 ? new Color(.23f, .28f, .33f) : new Color(.18f, .22f, .27f));
+            var wall = new Color(.33f, .38f, .44f);
+            CreatePrimitive("North Wall", PrimitiveType.Cube, new Vector3(0, 1.2f, KitchenHalfDepth), new Vector3(width + .4f, 2.4f, .4f), wall);
+            CreatePrimitive("South Wall", PrimitiveType.Cube, new Vector3(0, 1.2f, -KitchenHalfDepth), new Vector3(width + .4f, 2.4f, .4f), wall);
+            CreatePrimitive("East Wall", PrimitiveType.Cube, new Vector3(KitchenHalfWidth, 1.2f, 0), new Vector3(.4f, 2.4f, depth), wall);
+            CreatePrimitive("West Wall", PrimitiveType.Cube, new Vector3(-KitchenHalfWidth, 1.2f, 0), new Vector3(.4f, 2.4f, depth), wall);
 
             player = CreatePrimitive("Genos Chef", PrimitiveType.Capsule, new Vector3(0, 1.1f, -2.5f), new Vector3(.85f, 1f, .85f), new Color(.055f, .065f, .08f)).AddComponent<PlayerController>();
             CreateChefDetails(player.transform);
-            AddStation<FridgeStation>("Refrigerator", new Vector3(6.9f, .9f, 3.9f), new Vector3(2.2f, 1.8f, 2.4f), new Color(.12f, .58f, .82f));
-            AddStation<ChopStation>("Chopping Table", new Vector3(1.7f, .65f, 2.7f), new Vector3(3.2f, 1.3f, 1.7f), new Color(.18f, .62f, .39f));
-            AddStation<StoveStation>("Stove", new Vector3(1.7f, .65f, -.1f), new Vector3(3.2f, 1.3f, 1.7f), new Color(.25f, .28f, .33f));
-            AddStation<TrashStation>("Trash", new Vector3(6.9f, .75f, -3.8f), new Vector3(1.8f, 1.5f, 1.8f), new Color(.88f, .34f, .15f));
-            for (int i = 0; i < 4; i++) { var window = AddStation<CustomerWindow>("Window " + (i + 1), new Vector3(-7.7f, .7f, 4.4f - i * 2.9f), new Vector3(1.8f, 1.4f, 1.8f), new Color(.7f, .2f, .32f)); window.Index = i; customerWindows[i] = window; }
+            AddStation<FridgeStation>("Refrigerator", FridgePosition, new Vector3(2.2f, 1.8f, 2.4f), new Color(.12f, .58f, .82f));
+            AddStation<ChopStation>("Chopping Table", ChopPosition, new Vector3(3.2f, 1.3f, 1.7f), new Color(.18f, .62f, .39f));
+            AddStation<StoveStation>("Stove", StovePosition, new Vector3(3.2f, 1.3f, 1.7f), new Color(.25f, .28f, .33f));
+            AddStation<TrashStation>("Trash", new Vector3(8.55f, .75f, -5.65f), new Vector3(1.8f, 1.5f, 1.8f), new Color(.88f, .34f, .15f));
+            for (int i = 0; i < 4; i++) { var window = AddStation<CustomerWindow>("Window " + (i + 1), new Vector3(-9.05f, .7f, 5.25f - i * 3.5f), new Vector3(1.8f, 1.4f, 1.8f), new Color(.7f, .2f, .32f)); window.Index = i; customerWindows[i] = window; }
             CreateKitchenDetails();
             CreateHeroEasterEggs();
             var lightGo = new GameObject("Kitchen Light"); var light = lightGo.AddComponent<Light>(); light.type = LightType.Directional; light.intensity = 1.15f; light.transform.rotation = Quaternion.Euler(45, -30, 0);
@@ -429,7 +443,7 @@ namespace YesChef
             if (gameCamera == null) return;
             lastScreenWidth = Screen.width; lastScreenHeight = Screen.height;
             float aspect = Mathf.Max(1f, (float)Screen.width / Mathf.Max(1, Screen.height));
-            gameCamera.orthographicSize = Mathf.Max(7.6f, 10.2f / aspect);
+            gameCamera.orthographicSize = Mathf.Max(8.7f, (KitchenHalfWidth + 1.3f) / aspect);
         }
 
         void CreateChefDetails(Transform chef)
@@ -477,23 +491,23 @@ namespace YesChef
 
         void CreateKitchenDetails()
         {
-            CreatePrimitive("Fridge Door", PrimitiveType.Cube, new Vector3(6.9f, 1.28f, 2.66f), new Vector3(1.9f, .85f, .08f), new Color(.42f, .82f, .98f));
-            CreatePrimitive("Fridge Handle", PrimitiveType.Cube, new Vector3(7.62f, 1.25f, 2.55f), new Vector3(.11f, .62f, .12f), new Color(.88f, .94f, .98f));
-            CreatePrimitive("Chopping Board", PrimitiveType.Cube, new Vector3(1.7f, 1.34f, 2.7f), new Vector3(1.75f, .08f, 1.05f), new Color(.72f, .48f, .24f));
-            CreatePrimitive("Knife", PrimitiveType.Cube, new Vector3(1.7f, 1.46f, 2.7f), new Vector3(.12f, .06f, .8f), new Color(.82f, .88f, .92f));
-            for (int i = 0; i < 2; i++) CreatePrimitive("Burner " + (i + 1), PrimitiveType.Cylinder, new Vector3(.9f + i * 1.6f, 1.37f, -.1f), new Vector3(.58f, .06f, .58f), new Color(.05f, .06f, .07f));
-            CreatePrimitive("Service Counter", PrimitiveType.Cube, new Vector3(-7.1f, .28f, 0), new Vector3(1.05f, .28f, 12f), new Color(.48f, .27f, .13f));
-            CreateDecoration("Runner Mat", PrimitiveType.Cube, new Vector3(1.2f, .23f, -4.9f), new Vector3(6.2f, .04f, 1.15f), new Color(.5f, .08f, .16f));
-            CreateDecoration("Sink Counter", PrimitiveType.Cube, new Vector3(4.8f, .65f, 4.9f), new Vector3(2.35f, 1.3f, 1.15f), new Color(.25f, .48f, .58f));
-            CreateDecoration("Sink Basin", PrimitiveType.Cube, new Vector3(4.8f, 1.34f, 4.9f), new Vector3(1.25f, .1f, .7f), new Color(.55f, .68f, .72f));
-            CreateDecoration("Faucet", PrimitiveType.Cylinder, new Vector3(4.8f, 1.62f, 5.2f), new Vector3(.09f, .35f, .09f), new Color(.75f, .82f, .86f));
+            CreatePrimitive("Fridge Door", PrimitiveType.Cube, FridgePosition + new Vector3(0f, .38f, -1.24f), new Vector3(1.9f, .85f, .08f), new Color(.42f, .82f, .98f));
+            CreatePrimitive("Fridge Handle", PrimitiveType.Cube, FridgePosition + new Vector3(.72f, .35f, -1.35f), new Vector3(.11f, .62f, .12f), new Color(.88f, .94f, .98f));
+            CreatePrimitive("Chopping Board", PrimitiveType.Cube, ChopPosition + new Vector3(0f, .69f, 0f), new Vector3(1.75f, .08f, 1.05f), new Color(.72f, .48f, .24f));
+            CreatePrimitive("Knife", PrimitiveType.Cube, ChopPosition + new Vector3(0f, .81f, 0f), new Vector3(.12f, .06f, .8f), new Color(.82f, .88f, .92f));
+            for (int i = 0; i < 2; i++) CreatePrimitive("Burner " + (i + 1), PrimitiveType.Cylinder, StovePosition + new Vector3(-.8f + i * 1.6f, .72f, 0f), new Vector3(.58f, .06f, .58f), new Color(.05f, .06f, .07f));
+            CreateDecoration("Service Counter", PrimitiveType.Cube, new Vector3(-8.85f, .28f, 0), new Vector3(1.05f, .28f, 14f), new Color(.48f, .27f, .13f));
+            CreateDecoration("Runner Mat", PrimitiveType.Cube, new Vector3(1.2f, .23f, -6.15f), new Vector3(6.2f, .04f, 1.15f), new Color(.5f, .08f, .16f));
+            CreateDecoration("Sink Counter", PrimitiveType.Cube, new Vector3(4.75f, .65f, 6.45f), new Vector3(2.35f, 1.3f, 1.15f), new Color(.25f, .48f, .58f));
+            CreateDecoration("Sink Basin", PrimitiveType.Cube, new Vector3(4.75f, 1.34f, 6.45f), new Vector3(1.25f, .1f, .7f), new Color(.55f, .68f, .72f));
+            CreateDecoration("Faucet", PrimitiveType.Cylinder, new Vector3(4.75f, 1.62f, 6.75f), new Vector3(.09f, .35f, .09f), new Color(.75f, .82f, .86f));
             for (int i = 0; i < 4; i++)
             {
-                CreateDecoration("Wall Cabinet", PrimitiveType.Cube, new Vector3(-1.8f + i * 1.15f, 2.25f, 6.15f), new Vector3(1.02f, 1.25f, .28f), i % 2 == 0 ? new Color(.17f, .42f, .47f) : new Color(.2f, .5f, .42f));
+                CreateDecoration("Wall Cabinet", PrimitiveType.Cube, new Vector3(-1.8f + i * 1.15f, 2.25f, 7.15f), new Vector3(1.02f, 1.25f, .28f), i % 2 == 0 ? new Color(.17f, .42f, .47f) : new Color(.2f, .5f, .42f));
                 CreateDecoration("Pendant Light", PrimitiveType.Sphere, new Vector3(-4.2f + i * 2.8f, 4.2f, -1.8f), new Vector3(.35f, .18f, .35f), new Color(1f, .75f, .28f));
             }
-            CreateDecoration("Veg Crate", PrimitiveType.Cube, new Vector3(7.35f, .45f, .8f), new Vector3(1.2f, .65f, 1.2f), new Color(.5f, .3f, .12f));
-            for (int i = 0; i < 5; i++) CreateDecoration("Fresh Produce", PrimitiveType.Sphere, new Vector3(7.05f + (i % 2) * .45f, .88f, .55f + (i / 2) * .3f), Vector3.one * .22f, i % 2 == 0 ? new Color(.2f, .8f, .25f) : new Color(1f, .32f, .12f));
+            CreateDecoration("Veg Crate", PrimitiveType.Cube, new Vector3(9.45f, .45f, -.25f), new Vector3(1.2f, .65f, 1.2f), new Color(.5f, .3f, .12f));
+            for (int i = 0; i < 5; i++) CreateDecoration("Fresh Produce", PrimitiveType.Sphere, new Vector3(9.15f + (i % 2) * .45f, .88f, -.5f + (i / 2) * .3f), Vector3.one * .22f, i % 2 == 0 ? new Color(.2f, .8f, .25f) : new Color(1f, .32f, .12f));
             CreateCharacterParticles(GameObject.Find("Stove").transform, new Color(1f, .55f, .16f));
         }
 
@@ -505,27 +519,27 @@ namespace YesChef
         void CreateHeroEasterEggs()
         {
             // Saitama / OPM wall branding.
-            CreatePrimitive("Hero Poster", PrimitiveType.Cube, new Vector3(-3.9f, 2.05f, 6.22f), new Vector3(4.1f, 1.7f, .08f), new Color(1f, .78f, .08f));
-            CreateWorldLabel("OPM HERO KITCHEN", new Vector3(-3.9f, 2.1f, 6.12f), Quaternion.Euler(0, 180, 0), .14f, Color.red);
-            var saitama = AddCharacterBillboard("Saitama Mascot", "ChibiSaitama", new Vector3(-6.2f, 1.05f, 5.25f), new Vector2(1.55f, 2.32f));
+            CreatePrimitive("Hero Poster", PrimitiveType.Cube, new Vector3(-3.9f, 2.05f, 7.22f), new Vector3(4.1f, 1.7f, .08f), new Color(1f, .78f, .08f));
+            CreateWorldLabel("OPM HERO KITCHEN", new Vector3(-3.9f, 2.1f, 7.12f), Quaternion.Euler(0, 180, 0), .14f, Color.red);
+            var saitama = AddCharacterBillboard("Saitama Mascot", "ChibiSaitama", new Vector3(-7.1f, 1.05f, 6.25f), new Vector2(1.55f, 2.32f));
             ConfigureNpc(saitama, "Saitama", "Discount day. Want some cheese?", NpcGift.Cheese, new Color(1f, .82f, .15f));
 
             // Tatsumaki floating above the kitchen with a green psychic aura.
-            var tatsumaki = AddCharacterBillboard("Flying Tatsumaki", "ChibiTatsumaki", new Vector3(5.1f, 3.2f, .8f), new Vector2(1.7f, 2.55f));
+            var tatsumaki = AddCharacterBillboard("Flying Tatsumaki", "ChibiTatsumaki", new Vector3(5.25f, 3.2f, 5.5f), new Vector2(1.7f, 2.55f));
             ConfigureNpc(tatsumaki, "Tatsumaki", "Move. I'll prepare that with psychic power.", NpcGift.PrepareAny, new Color(.2f, 1f, .4f));
 
             // Bang and Bomb are permanent prep cooks beside a second chopping board.
-            CreatePrimitive("Masters Prep Table", PrimitiveType.Cube, new Vector3(-1.5f, .6f, 4.8f), new Vector3(2.7f, 1.2f, 1.25f), new Color(.35f, .62f, .38f));
-            var masters = AddCharacterBillboard("Bang and Bomb Chopping", "ChibiBangBomb", new Vector3(-1.5f, 1.2f, 4.15f), new Vector2(3.1f, 2.58f));
+            CreatePrimitive("Masters Prep Table", PrimitiveType.Cube, new Vector3(-2.35f, .6f, 6.25f), new Vector3(2.7f, 1.2f, 1.25f), new Color(.35f, .62f, .38f));
+            var masters = AddCharacterBillboard("Bang and Bomb Chopping", "ChibiBangBomb", new Vector3(-2.35f, 1.2f, 5.7f), new Vector2(3.1f, 2.58f));
             ConfigureNpc(masters, "Bang & Bomb", "A master needs only one strike to chop vegetables.", NpcGift.PrepareVegetable, new Color(.75f, .9f, 1f));
-            for (int i = 0; i < 3; i++) AddChefPart(transform, "Chopped Veg", PrimitiveType.Sphere, new Vector3(-1.8f + i * .3f, 1.27f, 4.8f), Vector3.one * .16f, new Color(.15f, .85f, .25f));
+            for (int i = 0; i < 3; i++) AddChefPart(transform, "Chopped Veg", PrimitiveType.Sphere, new Vector3(-2.65f + i * .3f, 1.27f, 6.25f), Vector3.one * .16f, new Color(.15f, .85f, .25f));
 
             // King quietly plays games in the corner.
-            CreatePrimitive("King Arcade Cabinet", PrimitiveType.Cube, new Vector3(5.2f, 1.05f, -5.25f), new Vector3(1.45f, 2.1f, .85f), new Color(.17f, .12f, .3f));
-            CreatePrimitive("Arcade Screen", PrimitiveType.Cube, new Vector3(5.2f, 1.35f, -4.79f), new Vector3(1.08f, .72f, .05f), new Color(.15f, .85f, 1f));
-            var king = AddCharacterBillboard("King Gaming", "ChibiKing", new Vector3(5.2f, 1.0f, -3.85f), new Vector2(1.7f, 1.86f));
+            CreatePrimitive("King Arcade Cabinet", PrimitiveType.Cube, new Vector3(5.35f, 1.05f, -6.55f), new Vector3(1.45f, 2.1f, .85f), new Color(.17f, .12f, .3f));
+            CreatePrimitive("Arcade Screen", PrimitiveType.Cube, new Vector3(5.35f, 1.35f, -6.09f), new Vector3(1.08f, .72f, .05f), new Color(.15f, .85f, 1f));
+            var king = AddCharacterBillboard("King Gaming", "ChibiKing", new Vector3(5.35f, 1.0f, -5.15f), new Vector2(1.7f, 1.86f));
             ConfigureNpc(king, "King", "Can't pause. This is the final boss.", NpcGift.None, new Color(.35f, .65f, 1f));
-            CreateWorldLabel("KING OF GAMES", new Vector3(5.2f, 2.22f, -4.76f), Quaternion.Euler(0, 0, 0), .08f, new Color(.5f, .9f, 1f));
+            CreateWorldLabel("KING OF GAMES", new Vector3(5.35f, 2.22f, -6.06f), Quaternion.Euler(0, 0, 0), .08f, new Color(.5f, .9f, 1f));
         }
 
         void ConfigureNpc(GameObject root, string characterName, string dialogue, NpcGift gift, Color effectColor)
@@ -696,7 +710,7 @@ namespace YesChef
         string SchemeDisplayName() => ActiveControlScheme == ControlScheme.Touch ? "Touch" : ActiveControlScheme == ControlScheme.Gamepad ? "Gamepad" : "Keyboard & Mouse";
         string ActiveControlSummary()
         {
-            if (ActiveControlScheme == ControlScheme.Touch) return "V-PAD drag to move  •  RUN sprint  •  ACTION interact\nIngredient buttons appear beside the fridge  •  RUSH HELP and Pause stay on screen";
+            if (ActiveControlScheme == ControlScheme.Touch) return "Drag V-pad center to move  •  RUN sprint  •  ACTION interact\nIngredient buttons appear beside the fridge  •  RUSH HELP and Pause stay on screen";
             if (ActiveControlScheme == ControlScheme.Gamepad) return "Left Stick move  •  LB/L1 sprint  •  A/Cross interact\nX/Square veg  •  Y/Triangle cheese  •  B/Circle meat  •  RB/R1 rush  •  Menu pause";
             return "WASD / Arrows move  •  Shift sprint  •  E interact\n1 vegetables  •  2 cheese  •  3 meat  •  R rush  •  Esc pause";
         }
