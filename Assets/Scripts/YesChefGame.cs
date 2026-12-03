@@ -38,12 +38,12 @@ namespace YesChef
         public int LastTimeBonus;
         public int LastComboBonus;
 
-        public void Spawn(string customerName)
+        public void Spawn(string customerName, IngredientType[] recipe = null)
         {
             Required.Clear(); Delivered.Clear(); OpenFor = 0; Active = true; LastAward = 0;
             CustomerName = customerName;
-            int count = UnityEngine.Random.value < .5f ? 2 : 3;
-            for (int i = 0; i < count; i++) { Required.Add((IngredientType)UnityEngine.Random.Range(0, 3)); Delivered.Add(false); }
+            int count = recipe != null ? recipe.Length : UnityEngine.Random.value < .5f ? 2 : 3;
+            for (int i = 0; i < count; i++) { Required.Add(recipe != null ? recipe[i] : (IngredientType)UnityEngine.Random.Range(0, 3)); Delivered.Add(false); }
         }
 
         public bool TryDeliver(Ingredient ingredient)
@@ -54,6 +54,14 @@ namespace YesChef
             return false;
         }
 
+        public bool Wants(IngredientType type)
+        {
+            if (!Active) return false;
+            for (int i = 0; i < Required.Count; i++)
+                if (!Delivered[i] && Required[i] == type) return true;
+            return false;
+        }
+
         public bool Complete { get { for (int i = 0; i < Delivered.Count; i++) if (!Delivered[i]) return false; return Active; } }
         public int BaseValue { get { int total = 0; foreach (var item in Required) total += Ingredient.Value(item); return total; } }
         public int TimePenalty => Mathf.FloorToInt(OpenFor);
@@ -61,7 +69,8 @@ namespace YesChef
         public int Score => Mathf.Max(5, BaseValue - TimePenalty) + TimeBonus;
     }
 
-    public sealed class YesChefGame : MonoBehaviour
+    [DefaultExecutionOrder(-20)]
+    public sealed partial class YesChefGame : MonoBehaviour
     {
         public const float InteractionRadius = 2.65f;
         public static YesChefGame Instance { get; private set; }
@@ -74,12 +83,29 @@ namespace YesChef
         public readonly Order[] Orders = { new Order(), new Order(), new Order(), new Order() };
         static readonly string[] CustomerNames = { "Metal Bat", "Atomic Samurai", "Iaian", "A-Class Hero", "B-Class Hero", "C-Class Hero", "HA Executive", "Field Agent", "Tanktop Master", "Mumen Rider", "Fubuki", "Stinger", "Lightning Max", "Golden Ball", "Spring Mustachio", "HA Director" };
 
+        static readonly IngredientType[][] PracticeRecipes =
+        {
+            new[] { IngredientType.Cheese, IngredientType.Vegetable },
+            new[] { IngredientType.Cheese, IngredientType.Meat },
+            new[] { IngredientType.Vegetable, IngredientType.Vegetable },
+            new[] { IngredientType.Meat, IngredientType.Vegetable }
+        };
+        bool practice;
+        int peakCombo;
+        internal static float HudScale => Mathf.Min(1f, Screen.width / 1280f, Screen.height / 720f);
+        static float ViewWidth => Screen.width / HudScale;
+        static float ViewHeight => Screen.height / HudScale;
         const string HighScoreKey = "YesChef.HighScore";
         const string OnboardingKey = "YesChef.OnboardingSeen";
         readonly List<Interactable> interactables = new List<Interactable>();
         PlayerController player;
         readonly CustomerWindow[] customerWindows = new CustomerWindow[4];
         int nextCustomer;
+        int[] ticketsIssued = new int[4];
+        Interactable nearestStation;
+        ChopStation chopStation;
+        StoveStation stoveStation;
+        int cachedBest;
         GUIStyle title, heading, body, centered, button, small;
         Texture2D panelTexture;
         Texture2D splashTexture;
@@ -106,9 +132,13 @@ namespace YesChef
             if (Instance != null && Instance != this) { Destroy(gameObject); return; }
             Instance = this;
             firstSession = PlayerPrefs.GetInt(OnboardingKey, 0) == 0;
-            ActiveControlScheme = Application.isMobilePlatform ? ControlScheme.Touch : HasConnectedGamepad() ? ControlScheme.Gamepad : ControlScheme.KeyboardMouse;
-            Application.targetFrameRate = 120;
-            if (Application.isMobilePlatform) Screen.orientation = ScreenOrientation.LandscapeLeft;
+            cachedBest = PlayerPrefs.GetInt(HighScoreKey, 0);
+            ActiveControlScheme = TouchHardware() ? ControlScheme.Touch : HasConnectedGamepad() ? ControlScheme.Gamepad : ControlScheme.KeyboardMouse;
+            Application.targetFrameRate = Application.platform == RuntimePlatform.WebGLPlayer ? 60 : 120;
+#if UNITY_WEBGL && !UNITY_EDITOR
+            WebGLInput.captureAllKeyboardInput = false;
+#endif
+            if (Application.platform == RuntimePlatform.Android) Screen.orientation = ScreenOrientation.LandscapeLeft;
             BuildKitchen();
         }
         void OnEnable()
@@ -123,10 +153,18 @@ namespace YesChef
             splashTexture = Resources.Load<Texture2D>("ChefGenosSplash");
         }
 
+        void OnApplicationFocus(bool focused)
+        {
+            if (!focused) { ResetTouchInput(); if (Phase == GamePhase.Playing) Pause(); }
+        }
+
+        void OnApplicationPause(bool paused) { if (paused) OnApplicationFocus(false); }
+
         void Update()
         {
             DetectControlScheme();
-            if (Screen.width != lastScreenWidth || Screen.height != lastScreenHeight) FitCamera();
+            if (Screen.width != lastScreenWidth || Screen.height != lastScreenHeight) { ResetTouchInput(); FitCamera(); }
+            if (Phase != GamePhase.Playing && ActiveControlScheme == ControlScheme.Touch && HandleTouchModalInput()) return;
             if (Phase == GamePhase.Instructions)
             {
                 if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.JoystickButton0)) Begin();
@@ -145,7 +183,9 @@ namespace YesChef
                 else if (Input.GetKeyDown(KeyCode.JoystickButton1)) QuitGame();
                 return;
             }
-            if (Input.GetKeyDown(KeyCode.Escape) || Input.GetKeyDown(KeyCode.JoystickButton7)) { if (Phase == GamePhase.Playing) Pause(); else if (Phase == GamePhase.Paused) Resume(); }
+            if (Input.GetKeyDown(KeyCode.Escape) || Input.GetKeyDown(KeyCode.JoystickButton7)) { Pause(); return; }
+            if (ActiveControlScheme == ControlScheme.Touch) UpdateTouchInput();
+            if (Phase != GamePhase.Playing) return;
             if ((Input.GetKeyDown(KeyCode.R) || Input.GetKeyDown(KeyCode.JoystickButton5)) && SpeedSupportReady) ActivateSpeedSupport();
             scorePulse = Mathf.Max(0, scorePulse - Time.unscaledDeltaTime);
             if (Phase == GamePhase.Playing) speedSupportCooldown = Mathf.Max(0, speedSupportCooldown - Time.unscaledDeltaTime);
@@ -154,7 +194,7 @@ namespace YesChef
             if (speedSupportVisible <= 0 && speedSupportVisual != null && !speedSupportRunning) { Destroy(speedSupportVisual); speedSupportVisual = null; }
             if (Phase != GamePhase.Playing) return;
             UpdateDynamicHint();
-            Remaining -= Time.deltaTime;
+            if (!practice) Remaining -= Time.deltaTime;
             for (int i = 0; i < Orders.Length; i++)
             {
                 var order = Orders[i];
@@ -163,8 +203,14 @@ namespace YesChef
                 order.AwardVisibleFor = Mathf.Max(0, order.AwardVisibleFor - Time.deltaTime);
             }
             if (Remaining <= 0) EndGame();
-            var closest = Closest(player.transform.position, InteractionRadius);
-            foreach (var item in interactables) item.SetHighlighted(item == closest);
+
+        }
+
+        void LateUpdate()
+        {
+            if (Phase != GamePhase.Playing) return;
+            nearestStation = Closest(player.transform.position, InteractionRadius);
+            foreach (var item in interactables) item.SetHighlighted(item == nearestStation);
         }
 
         static bool HasConnectedGamepad()
@@ -179,23 +225,28 @@ namespace YesChef
             bool keyboard = Input.GetKey(KeyCode.W) || Input.GetKey(KeyCode.A) || Input.GetKey(KeyCode.S) || Input.GetKey(KeyCode.D)
                 || Input.GetKey(KeyCode.UpArrow) || Input.GetKey(KeyCode.DownArrow) || Input.GetKey(KeyCode.LeftArrow) || Input.GetKey(KeyCode.RightArrow)
                 || Input.GetKeyDown(KeyCode.E) || Input.GetKeyDown(KeyCode.R) || Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Return)
-                || Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1);
+                || Input.GetKeyDown(KeyCode.Escape) || (!TouchHardware() && (Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1)));
             if (keyboard) { SetControlScheme(ControlScheme.KeyboardMouse); return; }
             bool gamepadButton = false;
             for (int i = 0; i <= 19; i++) if (Input.GetKey((KeyCode)((int)KeyCode.JoystickButton0 + i))) { gamepadButton = true; break; }
             bool gamepadStick = HasConnectedGamepad() && (Mathf.Abs(Input.GetAxisRaw("Horizontal")) > .18f || Mathf.Abs(Input.GetAxisRaw("Vertical")) > .18f);
             if (gamepadButton || gamepadStick) SetControlScheme(ControlScheme.Gamepad);
-            else if (ActiveControlScheme == ControlScheme.Gamepad && !HasConnectedGamepad()) SetControlScheme(Application.isMobilePlatform ? ControlScheme.Touch : ControlScheme.KeyboardMouse);
+            else if (ActiveControlScheme == ControlScheme.Gamepad && !HasConnectedGamepad()) SetControlScheme(TouchHardware() ? ControlScheme.Touch : ControlScheme.KeyboardMouse);
         }
 
         void SetControlScheme(ControlScheme scheme)
         {
             if (ActiveControlScheme == scheme) return;
             ActiveControlScheme = scheme; schemeNoticeUntil = Time.unscaledTime + 2.2f; hintAlpha = .2f;
-            if (player != null) player.MobileMove = Vector2.zero;
+            ResetTouchInput();
         }
 
-        public void Register(Interactable item) => interactables.Add(item);
+        public void Register(Interactable item)
+        {
+            interactables.Add(item);
+            if (item is ChopStation chop) chopStation = chop;
+            if (item is StoveStation stove) stoveStation = stove;
+        }
         public Interactable Closest(Vector3 position, float radius)
         {
             Interactable best = null; float bestDistance = radius;
@@ -208,36 +259,44 @@ namespace YesChef
 
         public int CompleteOrder(int index)
         {
-            var order = Orders[index]; combo = comboWindow > 0 ? combo + 1 : 1; comboWindow = 12f;
+            var order = Orders[index]; combo = comboWindow > 0 ? combo + 1 : 1; comboWindow = 12f; peakCombo = Mathf.Max(peakCombo, combo);
             int comboBonus = Mathf.Max(0, combo - 1) * 5; int award = order.Score + comboBonus;
             Score = Mathf.Max(0, Score + award); OrdersServed++; scorePulse = .55f; order.LastAward = award; order.LastTimeBonus = order.TimeBonus; order.LastComboBonus = comboBonus; order.AwardVisibleFor = 3f; order.Active = false; order.RespawnIn = 5f;
             return award;
         }
 
-        void Begin()
+        void Begin() => BeginShift(false);
+        void BeginPractice() => BeginShift(true);
+        void BeginShift(bool usePracticeMode)
         {
+            practice = usePracticeMode; peakCombo = 0;
+            Array.Clear(ticketsIssued, 0, ticketsIssued.Length);
+            ResetTouchInput();
             StopAllCoroutines(); Score = 0; OrdersServed = 0; Remaining = 180f; newHighScore = false; scorePulse = 0; combo = 0; comboWindow = 0; speedSupportCooldown = 0; speedSupportVisible = 0; speedSupportRunning = false; if (speedSupportVisual != null) Destroy(speedSupportVisual); SetHeld(null); player.ResetPlayer();
             foreach (var station in interactables) station.ResetStation();
             nextCustomer = UnityEngine.Random.Range(0, CustomerNames.Length);
             for (int i = 0; i < Orders.Length; i++) SpawnOrder(i);
-            if (firstSession) { PlayerPrefs.SetInt(OnboardingKey, 1); PlayerPrefs.Save(); }
+            if (firstSession) { PlayerPrefs.SetInt(OnboardingKey, 1); PlayerPrefs.Save(); firstSession = false; }
             Phase = GamePhase.Playing; Time.timeScale = 1;
         }
-        void Pause() { Phase = GamePhase.Paused; Time.timeScale = 0; }
-        void Resume() { Phase = GamePhase.Playing; Time.timeScale = 1; }
+        void Pause() { ResetTouchInput(); player.StopMotion(); Phase = GamePhase.Paused; Time.timeScale = 0; }
+        void ReturnToMenu() { ResetTouchInput(); StopAllCoroutines(); Phase = GamePhase.Instructions; Time.timeScale = 1; }
+        void Resume() { ResetTouchInput(); Phase = GamePhase.Playing; Time.timeScale = 1; }
         void EndGame()
         {
-            Remaining = 0; Phase = GamePhase.GameOver; Time.timeScale = 0;
-            int previous = PlayerPrefs.GetInt(HighScoreKey, 0);
-            if (Score > previous) { PlayerPrefs.SetInt(HighScoreKey, Score); PlayerPrefs.Save(); newHighScore = true; }
+            ResetTouchInput(); player.StopMotion(); Remaining = 0; Phase = GamePhase.GameOver; Time.timeScale = 0;
+            if (Score > cachedBest) { cachedBest = Score; PlayerPrefs.SetInt(HighScoreKey, Score); PlayerPrefs.Save(); newHighScore = true; }
         }
 
         void QuitGame()
         {
+#if UNITY_WEBGL && !UNITY_EDITOR
+            ReturnToMenu();
+#elif UNITY_EDITOR
             Time.timeScale = 1f;
-#if UNITY_EDITOR
             UnityEditor.EditorApplication.isPlaying = false;
 #else
+            Time.timeScale = 1f;
             Application.Quit();
 #endif
         }
@@ -294,7 +353,11 @@ namespace YesChef
 
         public void TryTakeFromFridge(IngredientType type)
         {
-            if (Phase == GamePhase.Playing && Held == null && Closest(player.transform.position, InteractionRadius) is FridgeStation) SetHeld(new Ingredient(type));
+            if (Phase == GamePhase.Playing && CanChooseIngredient)
+            {
+                SetHeld(new Ingredient(type));
+                player.Notify("Picked up " + Held.DisplayName.ToLowerInvariant());
+            }
         }
 
         public bool TryInstantPrepare(IngredientType? requiredType = null)
@@ -332,30 +395,44 @@ namespace YesChef
                 for (int i = 0; i < Orders.Length; i++) if (i != windowIndex && Orders[i].Active && Orders[i].CustomerName == CustomerNames[profile]) { alreadyServing = true; break; }
                 if (!alreadyServing) break;
             }
-            Orders[windowIndex].Spawn(CustomerNames[profile]);
+            Orders[windowIndex].Spawn(CustomerNames[profile], (practice || ticketsIssued[windowIndex]++ == 0) ? PracticeRecipes[windowIndex] : null);
             if (customerWindows[windowIndex] != null) customerWindows[windowIndex].SetCustomer(CustomerNames[profile], profile < 8 ? "ChibiCustomerRoster" : "ChibiCustomerRoster2", profile % 8);
         }
+
+        const float KitchenHalfWidth = 10.5f;
+        const float KitchenHalfDepth = 7.5f;
+        static readonly Vector3 FridgePosition = new Vector3(7.8f, .9f, 4.9f);
+        static readonly Vector3 ChopPosition = new Vector3(1.4f, .65f, 3.35f);
+        static readonly Vector3 StovePosition = new Vector3(1.4f, .65f, -.55f);
 
         void BuildKitchen()
         {
             gameCamera = Camera.main;
             if (gameCamera == null) { var go = new GameObject("Main Camera"); gameCamera = go.AddComponent<Camera>(); go.tag = "MainCamera"; }
             gameCamera.transform.position = new Vector3(0, 18, -8.5f); gameCamera.transform.LookAt(Vector3.zero); gameCamera.orthographic = true; gameCamera.backgroundColor = new Color(.025f, .035f, .055f); FitCamera();
-            CreatePrimitive("Floor", PrimitiveType.Cube, Vector3.zero, new Vector3(18, .3f, 13), new Color(.14f, .17f, .21f));
-            for (int x = -4; x <= 4; x++) for (int z = -3; z <= 2; z++)
-                CreatePrimitive("Floor Tile", PrimitiveType.Cube, new Vector3(x * 2f, .18f, z * 2f + .5f), new Vector3(1.92f, .04f, 1.92f), ((x + z) & 1) == 0 ? new Color(.23f, .28f, .33f) : new Color(.18f, .22f, .27f));
-            CreatePrimitive("North Wall", PrimitiveType.Cube, new Vector3(0, 1.2f, 6.5f), new Vector3(18.5f, 2.4f, .4f), new Color(.33f, .38f, .44f));
-            CreatePrimitive("South Wall", PrimitiveType.Cube, new Vector3(0, 1.2f, -6.5f), new Vector3(18.5f, 2.4f, .4f), new Color(.33f, .38f, .44f));
-            CreatePrimitive("East Wall", PrimitiveType.Cube, new Vector3(9, 1.2f, 0), new Vector3(.4f, 2.4f, 13), new Color(.33f, .38f, .44f));
-            CreatePrimitive("West Wall", PrimitiveType.Cube, new Vector3(-9, 1.2f, 0), new Vector3(.4f, 2.4f, 13), new Color(.33f, .38f, .44f));
+            float width = KitchenHalfWidth * 2, depth = KitchenHalfDepth * 2;
+            CreatePrimitive("Floor", PrimitiveType.Cube, Vector3.zero, new Vector3(width, .36f, depth), new Color(.14f, .17f, .21f));
+            const int columns = 9, rows = 7;
+            float tileWidth = width / columns, tileDepth = depth / rows;
+            for (int x = 0; x < columns; x++)
+                for (int z = 0; z < rows; z++)
+                    CreateDecoration("Floor Tile", PrimitiveType.Cube,
+                        new Vector3((x + .5f) * tileWidth - KitchenHalfWidth, .19f, (z + .5f) * tileDepth - KitchenHalfDepth),
+                        new Vector3(tileWidth - .08f, .04f, tileDepth - .08f),
+                        ((x + z) & 1) == 0 ? new Color(.23f, .28f, .33f) : new Color(.18f, .22f, .27f));
+            var wall = new Color(.33f, .38f, .44f);
+            CreatePrimitive("North Wall", PrimitiveType.Cube, new Vector3(0, 1.2f, KitchenHalfDepth), new Vector3(width + .4f, 2.4f, .4f), wall);
+            CreatePrimitive("South Wall", PrimitiveType.Cube, new Vector3(0, 1.2f, -KitchenHalfDepth), new Vector3(width + .4f, 2.4f, .4f), wall);
+            CreatePrimitive("East Wall", PrimitiveType.Cube, new Vector3(KitchenHalfWidth, 1.2f, 0), new Vector3(.4f, 2.4f, depth), wall);
+            CreatePrimitive("West Wall", PrimitiveType.Cube, new Vector3(-KitchenHalfWidth, 1.2f, 0), new Vector3(.4f, 2.4f, depth), wall);
 
             player = CreatePrimitive("Genos Chef", PrimitiveType.Capsule, new Vector3(0, 1.1f, -2.5f), new Vector3(.85f, 1f, .85f), new Color(.055f, .065f, .08f)).AddComponent<PlayerController>();
             CreateChefDetails(player.transform);
-            AddStation<FridgeStation>("Refrigerator", new Vector3(6.9f, .9f, 3.9f), new Vector3(2.2f, 1.8f, 2.4f), new Color(.12f, .58f, .82f));
-            AddStation<ChopStation>("Chopping Table", new Vector3(1.7f, .65f, 2.7f), new Vector3(3.2f, 1.3f, 1.7f), new Color(.18f, .62f, .39f));
-            AddStation<StoveStation>("Stove", new Vector3(1.7f, .65f, -.1f), new Vector3(3.2f, 1.3f, 1.7f), new Color(.25f, .28f, .33f));
-            AddStation<TrashStation>("Trash", new Vector3(6.9f, .75f, -3.8f), new Vector3(1.8f, 1.5f, 1.8f), new Color(.88f, .34f, .15f));
-            for (int i = 0; i < 4; i++) { var window = AddStation<CustomerWindow>("Window " + (i + 1), new Vector3(-7.7f, .7f, 4.4f - i * 2.9f), new Vector3(1.8f, 1.4f, 1.8f), new Color(.7f, .2f, .32f)); window.Index = i; customerWindows[i] = window; }
+            AddStation<FridgeStation>("Refrigerator", FridgePosition, new Vector3(2.2f, 1.8f, 2.4f), new Color(.12f, .58f, .82f));
+            AddStation<ChopStation>("Chopping Table", ChopPosition, new Vector3(3.2f, 1.3f, 1.7f), new Color(.18f, .62f, .39f));
+            AddStation<StoveStation>("Stove", StovePosition, new Vector3(3.2f, 1.3f, 1.7f), new Color(.25f, .28f, .33f));
+            AddStation<TrashStation>("Trash", new Vector3(8.55f, .75f, -5.65f), new Vector3(1.8f, 1.5f, 1.8f), new Color(.88f, .34f, .15f));
+            for (int i = 0; i < 4; i++) { var window = AddStation<CustomerWindow>("Window " + (i + 1), new Vector3(-9.05f, .7f, 5.25f - i * 3.5f), new Vector3(1.8f, 1.4f, 1.8f), new Color(.7f, .2f, .32f)); window.Index = i; customerWindows[i] = window; }
             CreateKitchenDetails();
             CreateHeroEasterEggs();
             var lightGo = new GameObject("Kitchen Light"); var light = lightGo.AddComponent<Light>(); light.type = LightType.Directional; light.intensity = 1.15f; light.transform.rotation = Quaternion.Euler(45, -30, 0);
@@ -366,7 +443,7 @@ namespace YesChef
             if (gameCamera == null) return;
             lastScreenWidth = Screen.width; lastScreenHeight = Screen.height;
             float aspect = Mathf.Max(1f, (float)Screen.width / Mathf.Max(1, Screen.height));
-            gameCamera.orthographicSize = Mathf.Max(7.6f, 10.2f / aspect);
+            gameCamera.orthographicSize = Mathf.Max(8.7f, (KitchenHalfWidth + 1.3f) / aspect);
         }
 
         void CreateChefDetails(Transform chef)
@@ -414,23 +491,23 @@ namespace YesChef
 
         void CreateKitchenDetails()
         {
-            CreatePrimitive("Fridge Door", PrimitiveType.Cube, new Vector3(6.9f, 1.28f, 2.66f), new Vector3(1.9f, .85f, .08f), new Color(.42f, .82f, .98f));
-            CreatePrimitive("Fridge Handle", PrimitiveType.Cube, new Vector3(7.62f, 1.25f, 2.55f), new Vector3(.11f, .62f, .12f), new Color(.88f, .94f, .98f));
-            CreatePrimitive("Chopping Board", PrimitiveType.Cube, new Vector3(1.7f, 1.34f, 2.7f), new Vector3(1.75f, .08f, 1.05f), new Color(.72f, .48f, .24f));
-            CreatePrimitive("Knife", PrimitiveType.Cube, new Vector3(1.7f, 1.46f, 2.7f), new Vector3(.12f, .06f, .8f), new Color(.82f, .88f, .92f));
-            for (int i = 0; i < 2; i++) CreatePrimitive("Burner " + (i + 1), PrimitiveType.Cylinder, new Vector3(.9f + i * 1.6f, 1.37f, -.1f), new Vector3(.58f, .06f, .58f), new Color(.05f, .06f, .07f));
-            CreatePrimitive("Service Counter", PrimitiveType.Cube, new Vector3(-7.1f, .28f, 0), new Vector3(1.05f, .28f, 12f), new Color(.48f, .27f, .13f));
-            CreateDecoration("Runner Mat", PrimitiveType.Cube, new Vector3(1.2f, .23f, -4.9f), new Vector3(6.2f, .04f, 1.15f), new Color(.5f, .08f, .16f));
-            CreateDecoration("Sink Counter", PrimitiveType.Cube, new Vector3(4.8f, .65f, 4.9f), new Vector3(2.35f, 1.3f, 1.15f), new Color(.25f, .48f, .58f));
-            CreateDecoration("Sink Basin", PrimitiveType.Cube, new Vector3(4.8f, 1.34f, 4.9f), new Vector3(1.25f, .1f, .7f), new Color(.55f, .68f, .72f));
-            CreateDecoration("Faucet", PrimitiveType.Cylinder, new Vector3(4.8f, 1.62f, 5.2f), new Vector3(.09f, .35f, .09f), new Color(.75f, .82f, .86f));
+            CreatePrimitive("Fridge Door", PrimitiveType.Cube, FridgePosition + new Vector3(0f, .38f, -1.24f), new Vector3(1.9f, .85f, .08f), new Color(.42f, .82f, .98f));
+            CreatePrimitive("Fridge Handle", PrimitiveType.Cube, FridgePosition + new Vector3(.72f, .35f, -1.35f), new Vector3(.11f, .62f, .12f), new Color(.88f, .94f, .98f));
+            CreatePrimitive("Chopping Board", PrimitiveType.Cube, ChopPosition + new Vector3(0f, .69f, 0f), new Vector3(1.75f, .08f, 1.05f), new Color(.72f, .48f, .24f));
+            CreatePrimitive("Knife", PrimitiveType.Cube, ChopPosition + new Vector3(0f, .81f, 0f), new Vector3(.12f, .06f, .8f), new Color(.82f, .88f, .92f));
+            for (int i = 0; i < 2; i++) CreatePrimitive("Burner " + (i + 1), PrimitiveType.Cylinder, StovePosition + new Vector3(-.8f + i * 1.6f, .72f, 0f), new Vector3(.58f, .06f, .58f), new Color(.05f, .06f, .07f));
+            CreateDecoration("Service Counter", PrimitiveType.Cube, new Vector3(-8.85f, .28f, 0), new Vector3(1.05f, .28f, 14f), new Color(.48f, .27f, .13f));
+            CreateDecoration("Runner Mat", PrimitiveType.Cube, new Vector3(1.2f, .23f, -6.15f), new Vector3(6.2f, .04f, 1.15f), new Color(.5f, .08f, .16f));
+            CreateDecoration("Sink Counter", PrimitiveType.Cube, new Vector3(4.75f, .65f, 6.45f), new Vector3(2.35f, 1.3f, 1.15f), new Color(.25f, .48f, .58f));
+            CreateDecoration("Sink Basin", PrimitiveType.Cube, new Vector3(4.75f, 1.34f, 6.45f), new Vector3(1.25f, .1f, .7f), new Color(.55f, .68f, .72f));
+            CreateDecoration("Faucet", PrimitiveType.Cylinder, new Vector3(4.75f, 1.62f, 6.75f), new Vector3(.09f, .35f, .09f), new Color(.75f, .82f, .86f));
             for (int i = 0; i < 4; i++)
             {
-                CreateDecoration("Wall Cabinet", PrimitiveType.Cube, new Vector3(-1.8f + i * 1.15f, 2.25f, 6.15f), new Vector3(1.02f, 1.25f, .28f), i % 2 == 0 ? new Color(.17f, .42f, .47f) : new Color(.2f, .5f, .42f));
+                CreateDecoration("Wall Cabinet", PrimitiveType.Cube, new Vector3(-1.8f + i * 1.15f, 2.25f, 7.15f), new Vector3(1.02f, 1.25f, .28f), i % 2 == 0 ? new Color(.17f, .42f, .47f) : new Color(.2f, .5f, .42f));
                 CreateDecoration("Pendant Light", PrimitiveType.Sphere, new Vector3(-4.2f + i * 2.8f, 4.2f, -1.8f), new Vector3(.35f, .18f, .35f), new Color(1f, .75f, .28f));
             }
-            CreateDecoration("Veg Crate", PrimitiveType.Cube, new Vector3(7.35f, .45f, .8f), new Vector3(1.2f, .65f, 1.2f), new Color(.5f, .3f, .12f));
-            for (int i = 0; i < 5; i++) CreateDecoration("Fresh Produce", PrimitiveType.Sphere, new Vector3(7.05f + (i % 2) * .45f, .88f, .55f + (i / 2) * .3f), Vector3.one * .22f, i % 2 == 0 ? new Color(.2f, .8f, .25f) : new Color(1f, .32f, .12f));
+            CreateDecoration("Veg Crate", PrimitiveType.Cube, new Vector3(9.45f, .45f, -.25f), new Vector3(1.2f, .65f, 1.2f), new Color(.5f, .3f, .12f));
+            for (int i = 0; i < 5; i++) CreateDecoration("Fresh Produce", PrimitiveType.Sphere, new Vector3(9.15f + (i % 2) * .45f, .88f, -.5f + (i / 2) * .3f), Vector3.one * .22f, i % 2 == 0 ? new Color(.2f, .8f, .25f) : new Color(1f, .32f, .12f));
             CreateCharacterParticles(GameObject.Find("Stove").transform, new Color(1f, .55f, .16f));
         }
 
@@ -442,27 +519,27 @@ namespace YesChef
         void CreateHeroEasterEggs()
         {
             // Saitama / OPM wall branding.
-            CreatePrimitive("Hero Poster", PrimitiveType.Cube, new Vector3(-3.9f, 2.05f, 6.22f), new Vector3(4.1f, 1.7f, .08f), new Color(1f, .78f, .08f));
-            CreateWorldLabel("OPM HERO KITCHEN", new Vector3(-3.9f, 2.1f, 6.12f), Quaternion.Euler(0, 180, 0), .14f, Color.red);
-            var saitama = AddCharacterBillboard("Saitama Mascot", "ChibiSaitama", new Vector3(-6.2f, 1.05f, 5.25f), new Vector2(1.55f, 2.32f));
+            CreatePrimitive("Hero Poster", PrimitiveType.Cube, new Vector3(-3.9f, 2.05f, 7.22f), new Vector3(4.1f, 1.7f, .08f), new Color(1f, .78f, .08f));
+            CreateWorldLabel("OPM HERO KITCHEN", new Vector3(-3.9f, 2.1f, 7.12f), Quaternion.Euler(0, 180, 0), .14f, Color.red);
+            var saitama = AddCharacterBillboard("Saitama Mascot", "ChibiSaitama", new Vector3(-7.1f, 1.05f, 6.25f), new Vector2(1.55f, 2.32f));
             ConfigureNpc(saitama, "Saitama", "Discount day. Want some cheese?", NpcGift.Cheese, new Color(1f, .82f, .15f));
 
             // Tatsumaki floating above the kitchen with a green psychic aura.
-            var tatsumaki = AddCharacterBillboard("Flying Tatsumaki", "ChibiTatsumaki", new Vector3(5.1f, 3.2f, .8f), new Vector2(1.7f, 2.55f));
+            var tatsumaki = AddCharacterBillboard("Flying Tatsumaki", "ChibiTatsumaki", new Vector3(5.25f, 3.2f, 5.5f), new Vector2(1.7f, 2.55f));
             ConfigureNpc(tatsumaki, "Tatsumaki", "Move. I'll prepare that with psychic power.", NpcGift.PrepareAny, new Color(.2f, 1f, .4f));
 
             // Bang and Bomb are permanent prep cooks beside a second chopping board.
-            CreatePrimitive("Masters Prep Table", PrimitiveType.Cube, new Vector3(-1.5f, .6f, 4.8f), new Vector3(2.7f, 1.2f, 1.25f), new Color(.35f, .62f, .38f));
-            var masters = AddCharacterBillboard("Bang and Bomb Chopping", "ChibiBangBomb", new Vector3(-1.5f, 1.2f, 4.15f), new Vector2(3.1f, 2.58f));
+            CreatePrimitive("Masters Prep Table", PrimitiveType.Cube, new Vector3(-2.35f, .6f, 6.25f), new Vector3(2.7f, 1.2f, 1.25f), new Color(.35f, .62f, .38f));
+            var masters = AddCharacterBillboard("Bang and Bomb Chopping", "ChibiBangBomb", new Vector3(-2.35f, 1.2f, 5.7f), new Vector2(3.1f, 2.58f));
             ConfigureNpc(masters, "Bang & Bomb", "A master needs only one strike to chop vegetables.", NpcGift.PrepareVegetable, new Color(.75f, .9f, 1f));
-            for (int i = 0; i < 3; i++) AddChefPart(transform, "Chopped Veg", PrimitiveType.Sphere, new Vector3(-1.8f + i * .3f, 1.27f, 4.8f), Vector3.one * .16f, new Color(.15f, .85f, .25f));
+            for (int i = 0; i < 3; i++) AddChefPart(transform, "Chopped Veg", PrimitiveType.Sphere, new Vector3(-2.65f + i * .3f, 1.27f, 6.25f), Vector3.one * .16f, new Color(.15f, .85f, .25f));
 
             // King quietly plays games in the corner.
-            CreatePrimitive("King Arcade Cabinet", PrimitiveType.Cube, new Vector3(5.2f, 1.05f, -5.25f), new Vector3(1.45f, 2.1f, .85f), new Color(.17f, .12f, .3f));
-            CreatePrimitive("Arcade Screen", PrimitiveType.Cube, new Vector3(5.2f, 1.35f, -4.79f), new Vector3(1.08f, .72f, .05f), new Color(.15f, .85f, 1f));
-            var king = AddCharacterBillboard("King Gaming", "ChibiKing", new Vector3(5.2f, 1.0f, -3.85f), new Vector2(1.7f, 1.86f));
+            CreatePrimitive("King Arcade Cabinet", PrimitiveType.Cube, new Vector3(5.35f, 1.05f, -6.55f), new Vector3(1.45f, 2.1f, .85f), new Color(.17f, .12f, .3f));
+            CreatePrimitive("Arcade Screen", PrimitiveType.Cube, new Vector3(5.35f, 1.35f, -6.09f), new Vector3(1.08f, .72f, .05f), new Color(.15f, .85f, 1f));
+            var king = AddCharacterBillboard("King Gaming", "ChibiKing", new Vector3(5.35f, 1.0f, -5.15f), new Vector2(1.7f, 1.86f));
             ConfigureNpc(king, "King", "Can't pause. This is the final boss.", NpcGift.None, new Color(.35f, .65f, 1f));
-            CreateWorldLabel("KING OF GAMES", new Vector3(5.2f, 2.22f, -4.76f), Quaternion.Euler(0, 0, 0), .08f, new Color(.5f, .9f, 1f));
+            CreateWorldLabel("KING OF GAMES", new Vector3(5.35f, 2.22f, -6.06f), Quaternion.Euler(0, 0, 0), .08f, new Color(.5f, .9f, 1f));
         }
 
         void ConfigureNpc(GameObject root, string characterName, string dialogue, NpcGift gift, Color effectColor)
@@ -551,6 +628,14 @@ namespace YesChef
 
         void OnGUI()
         {
+            Matrix4x4 previous = GUI.matrix;
+            GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(HudScale, HudScale, 1f));
+            try { DrawInterface(); }
+            finally { GUI.matrix = previous; }
+        }
+
+        void DrawInterface()
+        {
             InitStyles();
             if (Phase == GamePhase.Instructions)
             {
@@ -559,45 +644,45 @@ namespace YesChef
                     : "DETECTED: " + SchemeDisplayName().ToUpperInvariant() + "\n" + ActiveControlSummary() + "\n\nPrepare ingredients, match the four orders, and beat your high score.";
                 DrawModal(firstSession ? "YOUR FIRST SHIFT" : "YES CHEF!", instructions, "START SHIFT", Begin); return;
             }
-            DrawHUD(); DrawOrders(); DrawInteraction(); if (ActiveControlScheme == ControlScheme.Touch) DrawTouchControls();
-            if (Phase == GamePhase.Paused) DrawModal("PAUSED", "The kitchen is waiting.", "RESUME", Resume);
-            else if (Phase == GamePhase.GameOver) DrawModal(newHighScore ? "NEW HIGH SCORE!" : "SHIFT COMPLETE", "FINAL SCORE   " + Score + "\nORDERS SERVED   " + OrdersServed + "\nHIGH SCORE   " + PlayerPrefs.GetInt(HighScoreKey, 0) + "\n\n" + (newHighScore ? "Outstanding service, Chef!" : "The kitchen is ready for another shift."), "PLAY AGAIN", Begin);
+            if (ActiveControlScheme == ControlScheme.Touch) { DrawMobileHud(); DrawTouchControls(); }
+            else { DrawHUD(); DrawOrders(); DrawInteraction(); }
+            if (Phase == GamePhase.Paused) DrawModal("PAUSED", practice ? "Practice has no time limit and does not save a high score." : "The kitchen is waiting.", "RESUME", Resume);
+            else if (Phase == GamePhase.GameOver) DrawModal(newHighScore ? "NEW HIGH SCORE!" : "SHIFT COMPLETE", "FINAL SCORE   " + Score + "\nORDERS SERVED   " + OrdersServed + "\nBEST COMBO   x" + peakCombo + "\nHIGH SCORE   " + cachedBest + "\n\n" + (newHighScore ? "Outstanding service, Chef!" : "The kitchen is ready for another shift."), "PLAY AGAIN", Begin);
         }
 
         void DrawHUD()
         {
             int secondsLeft = Mathf.CeilToInt(Remaining);
-            GUI.Box(new Rect(16, 14, 310, 104), GUIContent.none); GUI.Label(new Rect(30, 22, 280, 30), "TIME  " + (secondsLeft / 60) + ":" + (secondsLeft % 60).ToString("00"), heading);
+            GUI.Box(new Rect(16, 14, 310, 104), GUIContent.none); GUI.Label(new Rect(30, 22, 280, 30), practice ? "PRACTICE  /  NO TIMER" : "TIME  " + (secondsLeft / 60) + ":" + (secondsLeft % 60).ToString("00"), heading);
             var scoreStyle = new GUIStyle(body) { fontSize = scorePulse > 0 ? 22 : 17, fontStyle = scorePulse > 0 ? FontStyle.Bold : FontStyle.Normal };
             scoreStyle.normal.textColor = scorePulse > 0 ? new Color(1f, .84f, .2f) : body.normal.textColor;
-            GUI.Label(new Rect(30, 52, 280, 28), "Score  " + Score + "     Best  " + PlayerPrefs.GetInt(HighScoreKey, 0), scoreStyle);
+            GUI.Label(new Rect(30, 52, 280, 28), practice ? "Orders practiced: " + OrdersServed : "Score  " + Score + "     Best  " + cachedBest, scoreStyle);
             GUI.Label(new Rect(30, 80, 280, 25), "Holding: " + (Held == null ? "Nothing" : Held.DisplayName), body);
             if (combo > 0)
             {
                 GUI.color = new Color(1f, .5f, .85f); GUI.Label(new Rect(335, 16, 230, 30), "COMBO x" + combo + "   " + comboWindow.ToString("0.0") + "s", heading);
                 GUI.DrawTexture(new Rect(337, 48, 210 * Mathf.Clamp01(comboWindow / 12f), 6), Texture2D.whiteTexture); GUI.color = Color.white;
             }
-            if (GUI.Button(new Rect(Screen.width - 116, 18, 100, 38), Phase == GamePhase.Paused ? "Resume" : "Pause")) { if (Phase == GamePhase.Playing) Pause(); else if (Phase == GamePhase.Paused) Resume(); }
-            if (GUI.Button(new Rect(Screen.width - 116, 62, 100, 38), "Quit")) QuitGame();
+            if (GUI.Button(new Rect(ViewWidth - 116, 18, 100, 38), Phase == GamePhase.Paused ? "Resume" : "Pause")) { if (Phase == GamePhase.Playing) Pause(); else if (Phase == GamePhase.Paused) Resume(); }
             bool oldEnabled = GUI.enabled; GUI.enabled = SpeedSupportReady;
             string supportText = speedSupportCooldown > 0 ? "Rush " + Mathf.CeilToInt(speedSupportCooldown) + "s" : SpeedSupportReady ? "RUSH HELP!" : "Rush locked";
-            if (GUI.Button(new Rect(Screen.width - 146, 108, 130, 42), supportText)) ActivateSpeedSupport();
+            if (GUI.Button(new Rect(ViewWidth - 146, 108, 130, 42), supportText)) ActivateSpeedSupport();
             GUI.enabled = oldEnabled;
-            if (Time.unscaledTime < schemeNoticeUntil) GUI.Label(new Rect(Screen.width - 240, 158, 224, 28), "Controls: " + SchemeDisplayName(), centered);
+            if (Time.unscaledTime < schemeNoticeUntil) GUI.Label(new Rect(ViewWidth - 240, 158, 224, 28), "Controls: " + SchemeDisplayName(), centered);
         }
 
         void DrawOrders()
         {
-            float width = Mathf.Min(245, (Screen.width - 40) / 4f - 8); float start = (Screen.width - (width * 4 + 24)) / 2f;
+            float width = Mathf.Min(245, (ViewWidth - 40) / 4f - 8); float start = (ViewWidth - (width * 4 + 24)) / 2f;
             for (int i = 0; i < Orders.Length; i++)
             {
-                var o = Orders[i]; Rect rect = new Rect(start + i * (width + 8), Screen.height - 172, width, 154); GUI.Box(rect, GUIContent.none);
+                var o = Orders[i]; Rect rect = new Rect(start + i * (width + 8), ViewHeight - 172, width, 154); GUI.Box(rect, GUIContent.none);
                 GUI.Label(new Rect(rect.x + 10, rect.y + 6, width - 20, 24), "WINDOW " + (i + 1), heading);
                 if (!o.Active) { GUI.Label(new Rect(rect.x + 10, rect.y + 45, width - 20, 45), "Next order in " + Mathf.CeilToInt(o.RespawnIn) + "s", centered); }
                 else
                 {
                     GUI.Label(new Rect(rect.x + 10, rect.y + 33, width - 20, 22), o.CustomerName + "  •  " + Mathf.FloorToInt(o.OpenFor) + "s", small);
-                    for (int j = 0; j < o.Required.Count; j++) { GUI.color = o.Delivered[j] ? new Color(.35f, 1f, .45f) : Color.white; GUI.Label(new Rect(rect.x + 10, rect.y + 56 + j * 23, width - 20, 22), (o.Delivered[j] ? "✓ " : "○ ") + o.Required[j], small); }
+                    for (int j = 0; j < o.Required.Count; j++) { GUI.color = o.Delivered[j] ? new Color(.35f, 1f, .45f) : Color.white; GUI.Label(new Rect(rect.x + 10, rect.y + 56 + j * 23, width - 20, 22), (o.Delivered[j] ? "OK " : "○ ") + o.Required[j], small); }
                     GUI.color = Color.white;
                     GUI.color = new Color(1f, .82f, .3f); GUI.Label(new Rect(rect.x + 10, rect.y + 126, width - 20, 20), "Speed bonus: +" + o.TimeBonus + "  •  Min reward: +5", small); GUI.color = Color.white;
                 }
@@ -607,25 +692,25 @@ namespace YesChef
 
         void DrawInteraction()
         {
-            if (Phase != GamePhase.Playing) return; var nearest = Closest(player.transform.position, InteractionRadius);
-            if (nearest != null) GUI.Label(new Rect(Screen.width / 2 - 240, Screen.height - 212, 480, 34), FormatPrompt(nearest.Prompt(this)), centered);
-            if (player.StatusText != null) GUI.Label(new Rect(Screen.width / 2 - 260, 128, 520, 32), player.StatusText, centered);
-            GUI.Box(new Rect(Screen.width / 2 - 300, 15, 600, 70), GUIContent.none);
-            GUI.Label(new Rect(Screen.width / 2 - 285, 20, 570, 24), "CURRENT HINT", heading);
+            if (Phase != GamePhase.Playing) return; var nearest = nearestStation;
+            if (nearest != null) GUI.Label(new Rect(ViewWidth / 2 - 240, ViewHeight - 212, 480, 34), FormatPrompt(nearest.Prompt(this)), centered);
+            if (player.StatusText != null) GUI.Label(new Rect(ViewWidth / 2 - 260, 128, 520, 32), player.StatusText, centered);
+            GUI.Box(new Rect(ViewWidth / 2 - 260, 15, 520, 70), GUIContent.none);
+            GUI.Label(new Rect(ViewWidth / 2 - 245, 20, 490, 24), "CURRENT HINT", heading);
             Color hintColor = dynamicHint.StartsWith("URGENT") ? new Color(1f, .42f, .32f) : dynamicHint.StartsWith("READY") ? new Color(.4f, 1f, .55f) : dynamicHint.StartsWith("KITCHEN RUSH") ? new Color(.45f, .82f, 1f) : Color.white;
-            hintColor.a = hintAlpha; GUI.color = hintColor; GUI.Label(new Rect(Screen.width / 2 - 285, 44, 570, 32), FormatPrompt(dynamicHint), centered); GUI.color = Color.white;
+            hintColor.a = hintAlpha; GUI.color = hintColor; GUI.Label(new Rect(ViewWidth / 2 - 245, 44, 490, 32), FormatPrompt(dynamicHint), centered); GUI.color = Color.white;
         }
 
         string FormatPrompt(string text)
         {
-            if (ActiveControlScheme == ControlScheme.Touch) return text.Replace("Press E", "Tap USE").Replace("press E", "tap USE").Replace("1, 2, or 3", "the VEG, CHEESE, or MEAT button").Replace("Press 1 Veg, 2 Cheese, or 3 Meat", "Tap VEG, CHEESE, or MEAT");
+            if (ActiveControlScheme == ControlScheme.Touch) return text.Replace("Press E", "Tap ACTION").Replace("press E", "tap ACTION").Replace("1, 2, or 3", "the VEG, CHEESE, or MEAT button").Replace("Press 1 Veg, 2 Cheese, or 3 Meat", "Tap VEG, CHEESE, or MEAT");
             return ActiveControlScheme == ControlScheme.Gamepad ? text.Replace("Press E", "A / Cross").Replace("press E", "press A / Cross").Replace("1, 2, or 3", "X, Y, or B").Replace("Press 1 Veg, 2 Cheese, or 3 Meat", "X Veg • Y Cheese • B Meat") : text;
         }
 
         string SchemeDisplayName() => ActiveControlScheme == ControlScheme.Touch ? "Touch" : ActiveControlScheme == ControlScheme.Gamepad ? "Gamepad" : "Keyboard & Mouse";
         string ActiveControlSummary()
         {
-            if (ActiveControlScheme == ControlScheme.Touch) return "D-pad move  •  RUN sprint  •  USE interact\nIngredient buttons appear beside the fridge  •  RUSH HELP and Pause stay on screen";
+            if (ActiveControlScheme == ControlScheme.Touch) return "Drag V-pad center to move  •  RUN sprint  •  ACTION interact\nIngredient buttons appear beside the fridge  •  RUSH HELP and Pause stay on screen";
             if (ActiveControlScheme == ControlScheme.Gamepad) return "Left Stick move  •  LB/L1 sprint  •  A/Cross interact\nX/Square veg  •  Y/Triangle cheese  •  B/Circle meat  •  RB/R1 rush  •  Menu pause";
             return "WASD / Arrows move  •  Shift sprint  •  E interact\n1 vegetables  •  2 cheese  •  3 meat  •  R rush  •  Esc pause";
         }
@@ -639,61 +724,65 @@ namespace YesChef
 
         string BuildDynamicHint()
         {
-            var nearest = Closest(player.transform.position, InteractionRadius);
-            if (nearest != null) return nearest.Prompt(this);
             if (Held != null)
             {
-                if (!Held.Ready && Held.Type == IngredientType.Vegetable) return "PREP STEP  •  Take raw vegetables to the green chopping table and press E.";
-                if (!Held.Ready && Held.Type == IngredientType.Meat) return "PREP STEP  •  Put raw meat in either stove slot. You can leave while it cooks.";
-                for (int i = 0; i < Orders.Length; i++) if (Orders[i].Active) for (int j = 0; j < Orders[i].Required.Count; j++)
-                    if (!Orders[i].Delivered[j] && Orders[i].Required[j] == Held.Type) return "DELIVERY  •  Window " + (i + 1) + " needs your " + Held.DisplayName + ".";
-                return "NO MATCH  •  No active order needs this. Use the trash or save it in hand.";
+                if (!Held.Ready) return Held.Type == IngredientType.Vegetable
+                    ? "PREP / Take raw veg to the green chopping table."
+                    : "PREP / Start cooking at the stove, then collect when ready.";
+                int closestMatch = -1;
+                float closestDistance = float.PositiveInfinity;
+                for (int i = 0; i < Orders.Length; i++)
+                {
+                    if (!Orders[i].Wants(Held.Type)) continue;
+                    float distance = (customerWindows[i].transform.position - player.transform.position).sqrMagnitude;
+                    if (distance < closestDistance) { closestDistance = distance; closestMatch = i; }
+                }
+                return closestMatch < 0 ? "NO MATCH / Save it for later or use the trash."
+                    : "DELIVERY / Window " + (closestMatch + 1) + " is the nearest match.";
             }
-            var table = FindFirstObjectByType<ChopStation>(); if (table != null && table.ReadyToCollect) return "READY  •  Chopped vegetables are waiting on the table.";
-            var stove = FindFirstObjectByType<StoveStation>(); if (stove != null && stove.ReadyToCollect) return "READY  •  Cooked meat is waiting on the stove.";
+            if (chopStation != null && chopStation.ReadyToCollect) return "READY / Chopped veg is waiting on the table.";
+            if (stoveStation != null && stoveStation.ReadyToCollect) return "READY / Cooked meat is waiting on the stove.";
             if (SpeedSupportReady) return "KITCHEN RUSH  •  Press R / RB or tap RUSH HELP to call Flashy Flash and Sonic.";
             float oldest = 0; int urgent = -1; for (int i = 0; i < Orders.Length; i++) if (Orders[i].Active && Orders[i].OpenFor > oldest) { oldest = Orders[i].OpenFor; urgent = i; }
             if (oldest > 32f) return "URGENT  •  Window " + (urgent + 1) + " has waited " + Mathf.FloorToInt(oldest) + " seconds. Prioritize it!";
             return "SUPPLY RUN  •  Go to the blue refrigerator and choose the next needed ingredient.";
         }
 
-        void DrawTouchControls()
-        {
-            if (Phase != GamePhase.Playing) { player.MobileMove = Vector2.zero; return; }
-            float y = Screen.height - 315; float size = 58; Vector2 move = Vector2.zero;
-            if (GUI.RepeatButton(new Rect(72, y, size, size), "▲")) move.y += 1;
-            if (GUI.RepeatButton(new Rect(72, y + 116, size, size), "▼")) move.y -= 1;
-            if (GUI.RepeatButton(new Rect(14, y + 58, size, size), "◀")) move.x -= 1;
-            if (GUI.RepeatButton(new Rect(130, y + 58, size, size), "▶")) move.x += 1;
-            player.MobileMove = move.normalized;
-            player.MobileSprint = GUI.RepeatButton(new Rect(14, y - 8, 72, 42), "RUN");
-            if (GUI.Button(new Rect(Screen.width - 92, y + 55, 76, 76), "USE")) player.UseNearest();
-            if (Closest(player.transform.position, InteractionRadius) is FridgeStation && Held == null)
-            {
-                if (GUI.Button(new Rect(Screen.width - 260, y - 8, 68, 48), "VEG")) TryTakeFromFridge(IngredientType.Vegetable);
-                if (GUI.Button(new Rect(Screen.width - 184, y - 8, 68, 48), "CHEESE")) TryTakeFromFridge(IngredientType.Cheese);
-                if (GUI.Button(new Rect(Screen.width - 108, y - 8, 68, 48), "MEAT")) TryTakeFromFridge(IngredientType.Meat);
-            }
-        }
-
         void DrawModal(string modalTitle, string text, string action, Action callback)
         {
             bool titleScreen = Phase == GamePhase.Instructions && splashTexture != null;
             if (titleScreen) DrawCoverTexture(splashTexture);
-            GUI.color = titleScreen ? new Color(1, 1, 1, .62f) : Color.white; GUI.DrawTexture(new Rect(0, 0, Screen.width, Screen.height), panelTexture); GUI.color = Color.white;
-            float w = Mathf.Min(720, Screen.width - 32); float h = Mathf.Min(firstSession && Phase == GamePhase.Instructions ? 540 : 410, Screen.height - 32);
-            float x = titleScreen && Screen.width > 1100 ? Mathf.Max(28, Screen.width * .06f) : (Screen.width - w) / 2; Rect r = new Rect(x, (Screen.height - h) / 2, w, h); GUI.Box(r, GUIContent.none);
+            GUI.color = titleScreen ? new Color(1, 1, 1, .62f) : Color.white; GUI.DrawTexture(new Rect(0, 0, ViewWidth, ViewHeight), panelTexture); GUI.color = Color.white;
+            bool mobile = ActiveControlScheme == ControlScheme.Touch;
+            Rect r = ModalBox(titleScreen, mobile);
+            float w = r.width, h = r.height;
+            if (mobile) Block(r, Ink); else GUI.Box(r, GUIContent.none);
             GUI.color = new Color(1f, .78f, .2f); GUI.DrawTexture(new Rect(r.x, r.y, w, 6), Texture2D.whiteTexture); GUI.color = Color.white;
             GUI.Label(new Rect(r.x + 25, r.y + 26, w - 50, 52), modalTitle, title);
+            if (mobile)
+            {
+                EnsureTouchStyles();
+                GUI.Label(new Rect(r.x + 28, r.y + 83, w - 56, h - 195), text, touchModalBody);
+                Plate(TouchMenuButton(r, false), Gold, action, true);
+                Plate(TouchMenuButton(r, true), Cool, Phase == GamePhase.Instructions ? "PRACTICE" : "MAIN MENU");
+                return;
+            }
             GUI.Label(new Rect(r.x + 45, r.y + 88, w - 90, h - 175), text, centered);
             if (GUI.Button(new Rect(r.x + w / 2 - 120, r.y + h - 68, 240, 46), action, button)) callback();
-            if (Phase == GamePhase.Instructions && GUI.Button(new Rect(r.x + 20, r.y + h - 62, 95, 36), "QUIT")) QuitGame();
+            if (Phase == GamePhase.Instructions)
+            {
+                if (GUI.Button(new Rect(r.x + w / 2 + 130, r.y + h - 68, 172, 46), "PRACTICE")) BeginPractice();
+#if !UNITY_WEBGL || UNITY_EDITOR
+                if (GUI.Button(new Rect(r.x + 20, r.y + h - 62, 95, 36), "QUIT")) QuitGame();
+#endif
+            }
+            else if (GUI.Button(new Rect(r.x + 20, r.y + h - 68, 145, 46), "MAIN MENU")) ReturnToMenu();
         }
 
         void DrawCoverTexture(Texture2D texture)
         {
-            float screenAspect = (float)Screen.width / Mathf.Max(1, Screen.height); float imageAspect = (float)texture.width / texture.height;
-            Rect rect = imageAspect > screenAspect ? new Rect((Screen.width - Screen.height * imageAspect) * .5f, 0, Screen.height * imageAspect, Screen.height) : new Rect(0, (Screen.height - Screen.width / imageAspect) * .5f, Screen.width, Screen.width / imageAspect);
+            float screenAspect = (float)ViewWidth / Mathf.Max(1, ViewHeight); float imageAspect = (float)texture.width / texture.height;
+            Rect rect = imageAspect > screenAspect ? new Rect((ViewWidth - ViewHeight * imageAspect) * .5f, 0, ViewHeight * imageAspect, ViewHeight) : new Rect(0, (ViewHeight - ViewWidth / imageAspect) * .5f, ViewWidth, ViewWidth / imageAspect);
             GUI.DrawTexture(rect, texture, ScaleMode.StretchToFill);
         }
     }
@@ -704,38 +793,34 @@ namespace YesChef
         public Vector2 MobileMove;
         public bool MobileSprint;
         public string StatusText => statusUntil > Time.unscaledTime ? status : null;
+        TrailRenderer trail;
         CharacterController controller; GameObject heldVisual; string status; float statusUntil; Vector3 smoothVelocity; Vector3 movement;
         void Awake()
         {
             var oldCollider = GetComponent<Collider>(); if (oldCollider != null) Destroy(oldCollider); controller = gameObject.AddComponent<CharacterController>(); controller.height = 2; controller.radius = .45f;
-            var trail = gameObject.AddComponent<TrailRenderer>(); trail.time = .22f; trail.startWidth = .32f; trail.endWidth = 0; trail.startColor = new Color(1f, .25f, .62f, .6f); trail.endColor = new Color(1f, .7f, .2f, 0); trail.minVertexDistance = .08f; var shader = Shader.Find("Sprites/Default"); if (shader != null) trail.material = new Material(shader);
+            trail = gameObject.AddComponent<TrailRenderer>(); trail.emitting = false; trail.time = .22f; trail.startWidth = .32f; trail.endWidth = 0; trail.startColor = new Color(1f, .25f, .62f, .6f); trail.endColor = new Color(1f, .7f, .2f, 0); trail.minVertexDistance = .08f; var shader = Shader.Find("Sprites/Default"); if (shader != null) trail.material = new Material(shader);
         }
         void Update()
         {
             var game = YesChefGame.Instance; if (game == null || game.Phase != GamePhase.Playing || controller == null) return;
-            Vector2 touchMove = ReadTouchMove(); Vector2 virtualMove = touchMove.sqrMagnitude > .01f ? touchMove : MobileMove;
-            Vector3 input = new Vector3(Input.GetAxisRaw("Horizontal") + virtualMove.x, 0, Input.GetAxisRaw("Vertical") + virtualMove.y); input = Vector3.ClampMagnitude(input, 1f);
-            bool sprinting = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift) || Input.GetKey(KeyCode.JoystickButton4) || MobileSprint;
+            var desktopMove = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
+            Vector2 move = game.ActiveControlScheme == ControlScheme.Touch ? MobileMove : desktopMove;
+            Vector3 input = Vector3.ClampMagnitude(new Vector3(move.x, 0, move.y), 1f);
+            bool sprinting = game.ActiveControlScheme == ControlScheme.Touch ? MobileSprint :
+                Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift) || Input.GetKey(KeyCode.JoystickButton4);
             float activeSpeed = Speed * (sprinting ? 1.38f : 1f);
-            movement = Vector3.SmoothDamp(movement, input * activeSpeed, ref smoothVelocity, input.sqrMagnitude > .01f ? .07f : .1f, activeSpeed * 4f, Time.deltaTime); controller.SimpleMove(movement);
+            movement = Vector3.SmoothDamp(movement, input * activeSpeed, ref smoothVelocity, input.sqrMagnitude > .01f ? .055f : .047f, activeSpeed * 9f, Time.deltaTime);
+            controller.SimpleMove(movement);
+            if (trail != null) trail.emitting = sprinting && movement.sqrMagnitude > 1f;
             if (input.sqrMagnitude > .08f) transform.forward = Vector3.Slerp(transform.forward, input.normalized, Time.deltaTime * 14);
             if (heldVisual != null) heldVisual.transform.localPosition = new Vector3(0, .9f + Mathf.Sin(Time.time * 6f) * .08f, .75f);
             if (Input.GetKeyDown(KeyCode.E) || Input.GetKeyDown(KeyCode.JoystickButton0)) UseNearest();
+            game.ResolveBufferedTouchAction();
         }
-        Vector2 ReadTouchMove()
-        {
-            if (Input.touchCount == 0) return Vector2.zero;
-            Vector2 center = new Vector2(101f, 228f);
-            for (int i = 0; i < Input.touchCount; i++)
-            {
-                Touch touch = Input.GetTouch(i); if (touch.position.x > 205f || touch.position.y > 345f) continue;
-                return Vector2.ClampMagnitude((touch.position - center) / 62f, 1f);
-            }
-            return Vector2.zero;
-        }
-        public void UseNearest() { var game = YesChefGame.Instance; if (game == null) return; var target = game.Closest(transform.position, YesChefGame.InteractionRadius); if (target != null) target.Interact(this, game); else Notify("Move closer to a station or character"); }
+        public void UseNearest() { var game = YesChefGame.Instance; if (game == null || game.Phase != GamePhase.Playing) return; var target = game.Closest(transform.position, YesChefGame.InteractionRadius); if (target != null) target.Interact(this, game); else Notify("Move closer to a station or character"); }
+        public void StopMotion() { movement = smoothVelocity = Vector3.zero; if (trail != null) { trail.emitting = false; trail.Clear(); } }
         public void Notify(string message) { status = message; statusUntil = Time.unscaledTime + 2.6f; }
-        public void ResetPlayer() { controller.enabled = false; transform.position = new Vector3(0, 1.1f, -2.5f); movement = smoothVelocity = Vector3.zero; MobileMove = Vector2.zero; MobileSprint = false; controller.enabled = true; }
+        public void ResetPlayer() { controller.enabled = false; transform.position = new Vector3(0, 1.1f, -2.5f); StopMotion(); status = null; statusUntil = 0; MobileMove = Vector2.zero; MobileSprint = false; controller.enabled = true; }
         public void SetHeldVisual(Ingredient ingredient)
         {
             if (heldVisual != null) Destroy(heldVisual); if (ingredient == null) return;
@@ -839,10 +924,10 @@ namespace YesChef
         protected override void Update()
         {
             base.Update();
-            var game = YesChefGame.Instance; var chef = FindFirstObjectByType<PlayerController>(); if (game == null || chef == null || game.Phase != GamePhase.Playing || game.Held != null || Vector3.Distance(transform.position, chef.transform.position) > YesChefGame.InteractionRadius) return;
-            if (Input.GetKeyDown(KeyCode.Alpha1) || Input.GetKeyDown(KeyCode.JoystickButton2)) game.SetHeld(new Ingredient(IngredientType.Vegetable));
-            else if (Input.GetKeyDown(KeyCode.Alpha2) || Input.GetKeyDown(KeyCode.JoystickButton3)) game.SetHeld(new Ingredient(IngredientType.Cheese));
-            else if (Input.GetKeyDown(KeyCode.Alpha3) || Input.GetKeyDown(KeyCode.JoystickButton1)) game.SetHeld(new Ingredient(IngredientType.Meat));
+            var game = YesChefGame.Instance; if (game == null || !game.CanChooseIngredient || game.Phase != GamePhase.Playing) return;
+            if (Input.GetKeyDown(KeyCode.Alpha1) || Input.GetKeyDown(KeyCode.JoystickButton2)) game.TryTakeFromFridge(IngredientType.Vegetable);
+            else if (Input.GetKeyDown(KeyCode.Alpha2) || Input.GetKeyDown(KeyCode.JoystickButton3)) game.TryTakeFromFridge(IngredientType.Cheese);
+            else if (Input.GetKeyDown(KeyCode.Alpha3) || Input.GetKeyDown(KeyCode.JoystickButton1)) game.TryTakeFromFridge(IngredientType.Meat);
         }
     }
 

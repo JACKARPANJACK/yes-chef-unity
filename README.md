@@ -8,6 +8,13 @@ A compact top-down 3D kitchen game built for the Tentworks Interactive developer
 2. Open `Assets/Main.unity`.
 3. Enter Play Mode and select **Start Shift**.
 
+Choose **Start Shift** for the original timed challenge, or **Practice**
+to learn with repeatable orders and no clock or saved highs. The results
+screen now shows your best combo of the shift.
+
+See [deployments](Deployments/README.md) for the Windows download and the
+Unity WebGL build/publish instructions.
+
 ## Controls
 
 - **WASD / Arrow keys:** Move; hold **Shift** to sprint
