@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Run a hero-powered kitchen as Chef Genos in this unofficial One Punch Man fan game.">
+<title>Yes Chef! | Hero Kitchen</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;background:#0d1016;color:#f9f7f0;font-family:system-ui,sans-serif}
+body{margin:0;padding:16px}
+main{max-width:1152px;margin:auto}
+header,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{color:#ffc95e;font:700 .75rem ui-monospace,monospace;letter-spacing:.18em;text-transform:uppercase}
+h1{margin:0 0 .4rem;font-size:clamp(1.6rem,5vw,2.8rem)}
+p{margin:.55rem 0}
+.stage{aspect-ratio:16/9;position:relative;overflow:hidden;border:1px solid #665938;border-radius:12px;background:#121720}
+.stage:fullscreen{width:100%;height:100%;aspect-ratio:auto;display:grid;place-items:center;border:0}
+canvas{display:block;width:100%;height:100%;touch-action:none;outline:none}
+.stage:fullscreen canvas{width:min(100vw,177.77vh);height:min(100vh,56.25vw)}
+canvas:focus-visible{outline:2px solid #ffc95e;outline-offset:-3px}
+.boot{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:20px;background:#131924}
+.boot[hidden],[hidden]{display:none!important}
+progress{width:min(320px,72vw);accent-color:#ffc95e;margin:.5rem auto}
+button{min-height:44px;border:1px solid #c39853;background:#201b13;color:#ffdb95;border-radius:8px;padding:0 14px;cursor:pointer;font-weight:700}
+button:disabled{opacity:.5;cursor:default}
+a{color:#ffda90}
+footer{font-size:.85rem;color:#c4cad6}
+.tip{display:none}
+@media (pointer:coarse) and (orientation:portrait){.tip{display:block;color:#ffda90}}
+@media (pointer:coarse) and (orientation:landscape) and (max-height:600px){
+  body{padding:8px}
+  main{max-width:min(1152px,calc((100dvh - 86px) * 16 / 9))}
+  header{gap:8px}
+  h1{margin:0;font-size:1.4rem}
+  .brand{font-size:.64rem}
+  footer{gap:0;font-size:.72rem}
+  footer p{margin:.25rem 0}
+}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="brand">Hero Association / Food Service</div><h1>Yes Chef!</h1></div><button id="fullscreen" disabled>Full screen</button></header>
+<p class="tip">For larger touch controls, rotate your device to landscape.</p>
+<div class="stage" id="stage">
+  <canvas id="game" tabindex="0" aria-label="Yes Chef game"></canvas>
+  <div class="boot" id="boot">
+    <p id="status" role="status">Loading the kitchen…</p>
+    <progress id="load" max="1" value="0" aria-label="Game loading progress"></progress>
+    <button id="retry" hidden>Reload game</button>
+  </div>
+</div>
+<footer><p>Click the game to focus. Keyboard, gamepad, or touch.</p><p>Unofficial fan game · <a href="https://github.com/JACKARPANJACK/yes-chef-unity">Source and Windows build</a></p></footer>
+</main>
+<script>
+"use strict";
+const canvas = document.getElementById("game"), stage = document.getElementById("stage");
+const fullscreen = document.getElementById("fullscreen"), status = document.getElementById("status");
+const progress = document.getElementById("load"), retry = document.getElementById("retry");
+const build = "./Build";
+const config = {
+  dataUrl: build + "/WebGL.data.unityweb",
+  frameworkUrl: build + "/WebGL.framework.js.unityweb",
+  codeUrl: build + "/WebGL.wasm.unityweb",
+  streamingAssetsUrl: "./StreamingAssets",
+  companyName: "GENOS",
+  productName: "Yes Chef!",
+  productVersion: "1.1",
+  devicePixelRatio: Math.min(window.devicePixelRatio || 1, 1.5)
+};
+function fail(error) {
+  console.error(error);
+  status.textContent = "The game couldn’t load. Try reloading in a WebGL 2-capable browser.";
+  progress.hidden = true;
+  retry.hidden = false;
+}
+retry.addEventListener("click", () => location.reload());
+canvas.addEventListener("pointerdown", () => canvas.focus({preventScroll:true}));
+canvas.addEventListener("keydown", event => {
+  if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(event.key)) event.preventDefault();
+});
+fullscreen.hidden = !stage.requestFullscreen;
+fullscreen.addEventListener("click", async () => {
+  try { if (document.fullscreenElement) await document.exitFullscreen(); else await stage.requestFullscreen(); }
+  catch (error) { console.warn(error); }
+  canvas.focus({preventScroll:true});
+});
+document.addEventListener("fullscreenchange", () => {
+  fullscreen.textContent = document.fullscreenElement ? "Exit full screen" : "Full screen";
+});
+const loader = document.createElement("script");
+loader.src = build + "/WebGL.loader.js";
+loader.onload = () => createUnityInstance(canvas, config, value => { progress.value = value; })
+  .then(() => { document.getElementById("boot").hidden = true; fullscreen.disabled = false; })
+  .catch(fail);
+loader.onerror = fail;
+document.body.appendChild(loader);
+</script>
+</body>
+</html>
