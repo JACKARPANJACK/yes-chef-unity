@@ -54,6 +54,14 @@ namespace YesChef
             return false;
         }
 
+        public bool Wants(IngredientType type)
+        {
+            if (!Active) return false;
+            for (int i = 0; i < Required.Count; i++)
+                if (!Delivered[i] && Required[i] == type) return true;
+            return false;
+        }
+
         public bool Complete { get { for (int i = 0; i < Delivered.Count; i++) if (!Delivered[i]) return false; return Active; } }
         public int BaseValue { get { int total = 0; foreach (var item in Required) total += Ingredient.Value(item); return total; } }
         public int TimePenalty => Mathf.FloorToInt(OpenFor);
@@ -61,7 +69,8 @@ namespace YesChef
         public int Score => Mathf.Max(5, BaseValue - TimePenalty) + TimeBonus;
     }
 
-    public sealed class YesChefGame : MonoBehaviour
+    [DefaultExecutionOrder(-20)]
+    public sealed partial class YesChefGame : MonoBehaviour
     {
         public const float InteractionRadius = 2.65f;
         public static YesChefGame Instance { get; private set; }
@@ -86,24 +95,17 @@ namespace YesChef
         internal static float HudScale => Mathf.Min(1f, Screen.width / 1280f, Screen.height / 720f);
         static float ViewWidth => Screen.width / HudScale;
         static float ViewHeight => Screen.height / HudScale;
-        static float TouchY => ViewHeight - 315f;
-        static Rect RunButton => new Rect(14, TouchY - 8, 58, 44);
-        static Rect UseButton => new Rect(ViewWidth - 92, TouchY + 55, 76, 76);
-        static Rect IngredientButton(int index) => new Rect(ViewWidth - 260 + index * 76, TouchY - 8, 68, 48);
-        static readonly Rect[] DirectionButtons =
-        {
-            new Rect(72, 0, 58, 58), new Rect(72, 116, 58, 58),
-            new Rect(14, 58, 58, 58), new Rect(130, 58, 58, 58)
-        };
-        static readonly Vector2[] Directions = { Vector2.up, Vector2.down, Vector2.left, Vector2.right };
-        static readonly string[] DirectionLabels = { "▲", "▼", "◀", "▶" };
-
         const string HighScoreKey = "YesChef.HighScore";
         const string OnboardingKey = "YesChef.OnboardingSeen";
         readonly List<Interactable> interactables = new List<Interactable>();
         PlayerController player;
         readonly CustomerWindow[] customerWindows = new CustomerWindow[4];
         int nextCustomer;
+        int[] ticketsIssued = new int[4];
+        Interactable nearestStation;
+        ChopStation chopStation;
+        StoveStation stoveStation;
+        int cachedBest;
         GUIStyle title, heading, body, centered, button, small;
         Texture2D panelTexture;
         Texture2D splashTexture;
@@ -130,12 +132,13 @@ namespace YesChef
             if (Instance != null && Instance != this) { Destroy(gameObject); return; }
             Instance = this;
             firstSession = PlayerPrefs.GetInt(OnboardingKey, 0) == 0;
-            ActiveControlScheme = Application.isMobilePlatform ? ControlScheme.Touch : HasConnectedGamepad() ? ControlScheme.Gamepad : ControlScheme.KeyboardMouse;
+            cachedBest = PlayerPrefs.GetInt(HighScoreKey, 0);
+            ActiveControlScheme = TouchHardware() ? ControlScheme.Touch : HasConnectedGamepad() ? ControlScheme.Gamepad : ControlScheme.KeyboardMouse;
             Application.targetFrameRate = Application.platform == RuntimePlatform.WebGLPlayer ? 60 : 120;
 #if UNITY_WEBGL && !UNITY_EDITOR
             WebGLInput.captureAllKeyboardInput = false;
 #endif
-            if (Application.isMobilePlatform) Screen.orientation = ScreenOrientation.LandscapeLeft;
+            if (Application.platform == RuntimePlatform.Android) Screen.orientation = ScreenOrientation.LandscapeLeft;
             BuildKitchen();
         }
         void OnEnable()
@@ -152,13 +155,16 @@ namespace YesChef
 
         void OnApplicationFocus(bool focused)
         {
-            if (!focused && Phase == GamePhase.Playing) Pause();
+            if (!focused) { ResetTouchInput(); if (Phase == GamePhase.Playing) Pause(); }
         }
+
+        void OnApplicationPause(bool paused) { if (paused) OnApplicationFocus(false); }
 
         void Update()
         {
             DetectControlScheme();
-            if (Screen.width != lastScreenWidth || Screen.height != lastScreenHeight) FitCamera();
+            if (Screen.width != lastScreenWidth || Screen.height != lastScreenHeight) { ResetTouchInput(); FitCamera(); }
+            if (Phase != GamePhase.Playing && ActiveControlScheme == ControlScheme.Touch && HandleTouchModalInput()) return;
             if (Phase == GamePhase.Instructions)
             {
                 if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.JoystickButton0)) Begin();
@@ -178,7 +184,8 @@ namespace YesChef
                 return;
             }
             if (Input.GetKeyDown(KeyCode.Escape) || Input.GetKeyDown(KeyCode.JoystickButton7)) { Pause(); return; }
-            if (ActiveControlScheme == ControlScheme.Touch) HandleTouchActions();
+            if (ActiveControlScheme == ControlScheme.Touch) UpdateTouchInput();
+            if (Phase != GamePhase.Playing) return;
             if ((Input.GetKeyDown(KeyCode.R) || Input.GetKeyDown(KeyCode.JoystickButton5)) && SpeedSupportReady) ActivateSpeedSupport();
             scorePulse = Mathf.Max(0, scorePulse - Time.unscaledDeltaTime);
             if (Phase == GamePhase.Playing) speedSupportCooldown = Mathf.Max(0, speedSupportCooldown - Time.unscaledDeltaTime);
@@ -196,8 +203,14 @@ namespace YesChef
                 order.AwardVisibleFor = Mathf.Max(0, order.AwardVisibleFor - Time.deltaTime);
             }
             if (Remaining <= 0) EndGame();
-            var closest = Closest(player.transform.position, InteractionRadius);
-            foreach (var item in interactables) item.SetHighlighted(item == closest);
+
+        }
+
+        void LateUpdate()
+        {
+            if (Phase != GamePhase.Playing) return;
+            nearestStation = Closest(player.transform.position, InteractionRadius);
+            foreach (var item in interactables) item.SetHighlighted(item == nearestStation);
         }
 
         static bool HasConnectedGamepad()
@@ -212,23 +225,28 @@ namespace YesChef
             bool keyboard = Input.GetKey(KeyCode.W) || Input.GetKey(KeyCode.A) || Input.GetKey(KeyCode.S) || Input.GetKey(KeyCode.D)
                 || Input.GetKey(KeyCode.UpArrow) || Input.GetKey(KeyCode.DownArrow) || Input.GetKey(KeyCode.LeftArrow) || Input.GetKey(KeyCode.RightArrow)
                 || Input.GetKeyDown(KeyCode.E) || Input.GetKeyDown(KeyCode.R) || Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Return)
-                || Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1);
+                || Input.GetKeyDown(KeyCode.Escape) || (!TouchHardware() && (Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1)));
             if (keyboard) { SetControlScheme(ControlScheme.KeyboardMouse); return; }
             bool gamepadButton = false;
             for (int i = 0; i <= 19; i++) if (Input.GetKey((KeyCode)((int)KeyCode.JoystickButton0 + i))) { gamepadButton = true; break; }
             bool gamepadStick = HasConnectedGamepad() && (Mathf.Abs(Input.GetAxisRaw("Horizontal")) > .18f || Mathf.Abs(Input.GetAxisRaw("Vertical")) > .18f);
             if (gamepadButton || gamepadStick) SetControlScheme(ControlScheme.Gamepad);
-            else if (ActiveControlScheme == ControlScheme.Gamepad && !HasConnectedGamepad()) SetControlScheme(Application.isMobilePlatform ? ControlScheme.Touch : ControlScheme.KeyboardMouse);
+            else if (ActiveControlScheme == ControlScheme.Gamepad && !HasConnectedGamepad()) SetControlScheme(TouchHardware() ? ControlScheme.Touch : ControlScheme.KeyboardMouse);
         }
 
         void SetControlScheme(ControlScheme scheme)
         {
             if (ActiveControlScheme == scheme) return;
             ActiveControlScheme = scheme; schemeNoticeUntil = Time.unscaledTime + 2.2f; hintAlpha = .2f;
-            if (player != null) { player.MobileMove = Vector2.zero; player.MobileSprint = false; }
+            ResetTouchInput();
         }
 
-        public void Register(Interactable item) => interactables.Add(item);
+        public void Register(Interactable item)
+        {
+            interactables.Add(item);
+            if (item is ChopStation chop) chopStation = chop;
+            if (item is StoveStation stove) stoveStation = stove;
+        }
         public Interactable Closest(Vector3 position, float radius)
         {
             Interactable best = null; float bestDistance = radius;
@@ -252,6 +270,8 @@ namespace YesChef
         void BeginShift(bool usePracticeMode)
         {
             practice = usePracticeMode; peakCombo = 0;
+            Array.Clear(ticketsIssued, 0, ticketsIssued.Length);
+            ResetTouchInput();
             StopAllCoroutines(); Score = 0; OrdersServed = 0; Remaining = 180f; newHighScore = false; scorePulse = 0; combo = 0; comboWindow = 0; speedSupportCooldown = 0; speedSupportVisible = 0; speedSupportRunning = false; if (speedSupportVisual != null) Destroy(speedSupportVisual); SetHeld(null); player.ResetPlayer();
             foreach (var station in interactables) station.ResetStation();
             nextCustomer = UnityEngine.Random.Range(0, CustomerNames.Length);
@@ -259,14 +279,13 @@ namespace YesChef
             if (firstSession) { PlayerPrefs.SetInt(OnboardingKey, 1); PlayerPrefs.Save(); firstSession = false; }
             Phase = GamePhase.Playing; Time.timeScale = 1;
         }
-        void Pause() { player.MobileMove = Vector2.zero; player.MobileSprint = false; Phase = GamePhase.Paused; Time.timeScale = 0; }
-        void ReturnToMenu() { StopAllCoroutines(); Phase = GamePhase.Instructions; Time.timeScale = 1; }
-        void Resume() { Phase = GamePhase.Playing; Time.timeScale = 1; }
+        void Pause() { ResetTouchInput(); player.StopMotion(); Phase = GamePhase.Paused; Time.timeScale = 0; }
+        void ReturnToMenu() { ResetTouchInput(); StopAllCoroutines(); Phase = GamePhase.Instructions; Time.timeScale = 1; }
+        void Resume() { ResetTouchInput(); Phase = GamePhase.Playing; Time.timeScale = 1; }
         void EndGame()
         {
-            Remaining = 0; Phase = GamePhase.GameOver; Time.timeScale = 0;
-            int previous = PlayerPrefs.GetInt(HighScoreKey, 0);
-            if (Score > previous) { PlayerPrefs.SetInt(HighScoreKey, Score); PlayerPrefs.Save(); newHighScore = true; }
+            ResetTouchInput(); player.StopMotion(); Remaining = 0; Phase = GamePhase.GameOver; Time.timeScale = 0;
+            if (Score > cachedBest) { cachedBest = Score; PlayerPrefs.SetInt(HighScoreKey, Score); PlayerPrefs.Save(); newHighScore = true; }
         }
 
         void QuitGame()
@@ -334,7 +353,11 @@ namespace YesChef
 
         public void TryTakeFromFridge(IngredientType type)
         {
-            if (Phase == GamePhase.Playing && Held == null && Closest(player.transform.position, InteractionRadius) is FridgeStation) SetHeld(new Ingredient(type));
+            if (Phase == GamePhase.Playing && CanChooseIngredient)
+            {
+                SetHeld(new Ingredient(type));
+                player.Notify("Picked up " + Held.DisplayName.ToLowerInvariant());
+            }
         }
 
         public bool TryInstantPrepare(IngredientType? requiredType = null)
@@ -372,7 +395,7 @@ namespace YesChef
                 for (int i = 0; i < Orders.Length; i++) if (i != windowIndex && Orders[i].Active && Orders[i].CustomerName == CustomerNames[profile]) { alreadyServing = true; break; }
                 if (!alreadyServing) break;
             }
-            Orders[windowIndex].Spawn(CustomerNames[profile], practice ? PracticeRecipes[windowIndex] : null);
+            Orders[windowIndex].Spawn(CustomerNames[profile], (practice || ticketsIssued[windowIndex]++ == 0) ? PracticeRecipes[windowIndex] : null);
             if (customerWindows[windowIndex] != null) customerWindows[windowIndex].SetCustomer(CustomerNames[profile], profile < 8 ? "ChibiCustomerRoster" : "ChibiCustomerRoster2", profile % 8);
         }
 
@@ -607,9 +630,10 @@ namespace YesChef
                     : "DETECTED: " + SchemeDisplayName().ToUpperInvariant() + "\n" + ActiveControlSummary() + "\n\nPrepare ingredients, match the four orders, and beat your high score.";
                 DrawModal(firstSession ? "YOUR FIRST SHIFT" : "YES CHEF!", instructions, "START SHIFT", Begin); return;
             }
-            DrawHUD(); DrawOrders(); DrawInteraction(); if (ActiveControlScheme == ControlScheme.Touch) DrawTouchControls();
+            if (ActiveControlScheme == ControlScheme.Touch) { DrawMobileHud(); DrawTouchControls(); }
+            else { DrawHUD(); DrawOrders(); DrawInteraction(); }
             if (Phase == GamePhase.Paused) DrawModal("PAUSED", practice ? "Practice has no time limit and does not save a high score." : "The kitchen is waiting.", "RESUME", Resume);
-            else if (Phase == GamePhase.GameOver) DrawModal(newHighScore ? "NEW HIGH SCORE!" : "SHIFT COMPLETE", "FINAL SCORE   " + Score + "\nORDERS SERVED   " + OrdersServed + "\nBEST COMBO   x" + peakCombo + "\nHIGH SCORE   " + PlayerPrefs.GetInt(HighScoreKey, 0) + "\n\n" + (newHighScore ? "Outstanding service, Chef!" : "The kitchen is ready for another shift."), "PLAY AGAIN", Begin);
+            else if (Phase == GamePhase.GameOver) DrawModal(newHighScore ? "NEW HIGH SCORE!" : "SHIFT COMPLETE", "FINAL SCORE   " + Score + "\nORDERS SERVED   " + OrdersServed + "\nBEST COMBO   x" + peakCombo + "\nHIGH SCORE   " + cachedBest + "\n\n" + (newHighScore ? "Outstanding service, Chef!" : "The kitchen is ready for another shift."), "PLAY AGAIN", Begin);
         }
 
         void DrawHUD()
@@ -618,7 +642,7 @@ namespace YesChef
             GUI.Box(new Rect(16, 14, 310, 104), GUIContent.none); GUI.Label(new Rect(30, 22, 280, 30), practice ? "PRACTICE  /  NO TIMER" : "TIME  " + (secondsLeft / 60) + ":" + (secondsLeft % 60).ToString("00"), heading);
             var scoreStyle = new GUIStyle(body) { fontSize = scorePulse > 0 ? 22 : 17, fontStyle = scorePulse > 0 ? FontStyle.Bold : FontStyle.Normal };
             scoreStyle.normal.textColor = scorePulse > 0 ? new Color(1f, .84f, .2f) : body.normal.textColor;
-            GUI.Label(new Rect(30, 52, 280, 28), practice ? "Orders practiced: " + OrdersServed : "Score  " + Score + "     Best  " + PlayerPrefs.GetInt(HighScoreKey, 0), scoreStyle);
+            GUI.Label(new Rect(30, 52, 280, 28), practice ? "Orders practiced: " + OrdersServed : "Score  " + Score + "     Best  " + cachedBest, scoreStyle);
             GUI.Label(new Rect(30, 80, 280, 25), "Holding: " + (Held == null ? "Nothing" : Held.DisplayName), body);
             if (combo > 0)
             {
@@ -644,7 +668,7 @@ namespace YesChef
                 else
                 {
                     GUI.Label(new Rect(rect.x + 10, rect.y + 33, width - 20, 22), o.CustomerName + "  •  " + Mathf.FloorToInt(o.OpenFor) + "s", small);
-                    for (int j = 0; j < o.Required.Count; j++) { GUI.color = o.Delivered[j] ? new Color(.35f, 1f, .45f) : Color.white; GUI.Label(new Rect(rect.x + 10, rect.y + 56 + j * 23, width - 20, 22), (o.Delivered[j] ? "✓ " : "○ ") + o.Required[j], small); }
+                    for (int j = 0; j < o.Required.Count; j++) { GUI.color = o.Delivered[j] ? new Color(.35f, 1f, .45f) : Color.white; GUI.Label(new Rect(rect.x + 10, rect.y + 56 + j * 23, width - 20, 22), (o.Delivered[j] ? "OK " : "○ ") + o.Required[j], small); }
                     GUI.color = Color.white;
                     GUI.color = new Color(1f, .82f, .3f); GUI.Label(new Rect(rect.x + 10, rect.y + 126, width - 20, 20), "Speed bonus: +" + o.TimeBonus + "  •  Min reward: +5", small); GUI.color = Color.white;
                 }
@@ -654,7 +678,7 @@ namespace YesChef
 
         void DrawInteraction()
         {
-            if (Phase != GamePhase.Playing) return; var nearest = Closest(player.transform.position, InteractionRadius);
+            if (Phase != GamePhase.Playing) return; var nearest = nearestStation;
             if (nearest != null) GUI.Label(new Rect(ViewWidth / 2 - 240, ViewHeight - 212, 480, 34), FormatPrompt(nearest.Prompt(this)), centered);
             if (player.StatusText != null) GUI.Label(new Rect(ViewWidth / 2 - 260, 128, 520, 32), player.StatusText, centered);
             GUI.Box(new Rect(ViewWidth / 2 - 260, 15, 520, 70), GUIContent.none);
@@ -665,14 +689,14 @@ namespace YesChef
 
         string FormatPrompt(string text)
         {
-            if (ActiveControlScheme == ControlScheme.Touch) return text.Replace("Press E", "Tap USE").Replace("press E", "tap USE").Replace("1, 2, or 3", "the VEG, CHEESE, or MEAT button").Replace("Press 1 Veg, 2 Cheese, or 3 Meat", "Tap VEG, CHEESE, or MEAT");
+            if (ActiveControlScheme == ControlScheme.Touch) return text.Replace("Press E", "Tap ACTION").Replace("press E", "tap ACTION").Replace("1, 2, or 3", "the VEG, CHEESE, or MEAT button").Replace("Press 1 Veg, 2 Cheese, or 3 Meat", "Tap VEG, CHEESE, or MEAT");
             return ActiveControlScheme == ControlScheme.Gamepad ? text.Replace("Press E", "A / Cross").Replace("press E", "press A / Cross").Replace("1, 2, or 3", "X, Y, or B").Replace("Press 1 Veg, 2 Cheese, or 3 Meat", "X Veg • Y Cheese • B Meat") : text;
         }
 
         string SchemeDisplayName() => ActiveControlScheme == ControlScheme.Touch ? "Touch" : ActiveControlScheme == ControlScheme.Gamepad ? "Gamepad" : "Keyboard & Mouse";
         string ActiveControlSummary()
         {
-            if (ActiveControlScheme == ControlScheme.Touch) return "D-pad move  •  RUN sprint  •  USE interact\nIngredient buttons appear beside the fridge  •  RUSH HELP and Pause stay on screen";
+            if (ActiveControlScheme == ControlScheme.Touch) return "V-PAD drag to move  •  RUN sprint  •  ACTION interact\nIngredient buttons appear beside the fridge  •  RUSH HELP and Pause stay on screen";
             if (ActiveControlScheme == ControlScheme.Gamepad) return "Left Stick move  •  LB/L1 sprint  •  A/Cross interact\nX/Square veg  •  Y/Triangle cheese  •  B/Circle meat  •  RB/R1 rush  •  Menu pause";
             return "WASD / Arrows move  •  Shift sprint  •  E interact\n1 vegetables  •  2 cheese  •  3 meat  •  R rush  •  Esc pause";
         }
@@ -686,75 +710,28 @@ namespace YesChef
 
         string BuildDynamicHint()
         {
-            var nearest = Closest(player.transform.position, InteractionRadius);
-            if (nearest != null) return nearest.Prompt(this);
             if (Held != null)
             {
-                if (!Held.Ready && Held.Type == IngredientType.Vegetable) return "PREP STEP  •  Take raw vegetables to the green chopping table and press E.";
-                if (!Held.Ready && Held.Type == IngredientType.Meat) return "PREP STEP  •  Put raw meat in either stove slot. You can leave while it cooks.";
-                for (int i = 0; i < Orders.Length; i++) if (Orders[i].Active) for (int j = 0; j < Orders[i].Required.Count; j++)
-                    if (!Orders[i].Delivered[j] && Orders[i].Required[j] == Held.Type) return "DELIVERY  •  Window " + (i + 1) + " needs your " + Held.DisplayName + ".";
-                return "NO MATCH  •  No active order needs this. Use the trash or save it in hand.";
+                if (!Held.Ready) return Held.Type == IngredientType.Vegetable
+                    ? "PREP / Take raw veg to the green chopping table."
+                    : "PREP / Start cooking at the stove, then collect when ready.";
+                int closestMatch = -1;
+                float closestDistance = float.PositiveInfinity;
+                for (int i = 0; i < Orders.Length; i++)
+                {
+                    if (!Orders[i].Wants(Held.Type)) continue;
+                    float distance = (customerWindows[i].transform.position - player.transform.position).sqrMagnitude;
+                    if (distance < closestDistance) { closestDistance = distance; closestMatch = i; }
+                }
+                return closestMatch < 0 ? "NO MATCH / Save it for later or use the trash."
+                    : "DELIVERY / Window " + (closestMatch + 1) + " is the nearest match.";
             }
-            var table = FindFirstObjectByType<ChopStation>(); if (table != null && table.ReadyToCollect) return "READY  •  Chopped vegetables are waiting on the table.";
-            var stove = FindFirstObjectByType<StoveStation>(); if (stove != null && stove.ReadyToCollect) return "READY  •  Cooked meat is waiting on the stove.";
+            if (chopStation != null && chopStation.ReadyToCollect) return "READY / Chopped veg is waiting on the table.";
+            if (stoveStation != null && stoveStation.ReadyToCollect) return "READY / Cooked meat is waiting on the stove.";
             if (SpeedSupportReady) return "KITCHEN RUSH  •  Press R / RB or tap RUSH HELP to call Flashy Flash and Sonic.";
             float oldest = 0; int urgent = -1; for (int i = 0; i < Orders.Length; i++) if (Orders[i].Active && Orders[i].OpenFor > oldest) { oldest = Orders[i].OpenFor; urgent = i; }
             if (oldest > 32f) return "URGENT  •  Window " + (urgent + 1) + " has waited " + Mathf.FloorToInt(oldest) + " seconds. Prioritize it!";
             return "SUPPLY RUN  •  Go to the blue refrigerator and choose the next needed ingredient.";
-        }
-
-        internal static void ReadTouchMovement(out Vector2 move, out bool sprint)
-        {
-            move = Vector2.zero; sprint = false;
-            for (int i = 0; i < Input.touchCount; i++)
-            {
-                Touch touch = Input.GetTouch(i);
-                if (touch.phase == TouchPhase.Ended || touch.phase == TouchPhase.Canceled) continue;
-                Vector2 point = TouchPoint(touch);
-                if (RunButton.Contains(point)) sprint = true;
-                for (int j = 0; j < DirectionButtons.Length; j++)
-                    if (DirectionRect(j).Contains(point)) move += Directions[j];
-            }
-            move = Vector2.ClampMagnitude(move, 1f);
-        }
-
-        static Vector2 TouchPoint(Touch touch) => new Vector2(touch.position.x, Screen.height - touch.position.y) / HudScale;
-        static Rect DirectionRect(int index)
-        {
-            Rect result = DirectionButtons[index];
-            result.y += TouchY;
-            return result;
-        }
-        void HandleTouchActions()
-        {
-            for (int i = 0; i < Input.touchCount; i++)
-            {
-                Touch touch = Input.GetTouch(i);
-                if (touch.phase != TouchPhase.Began) continue;
-                Vector2 point = TouchPoint(touch);
-                if (UseButton.Contains(point)) { player.UseNearest(); continue; }
-                if (!(Closest(player.transform.position, InteractionRadius) is FridgeStation) || Held != null) continue;
-                for (int j = 0; j < 3; j++)
-                    if (IngredientButton(j).Contains(point)) { TryTakeFromFridge((IngredientType)j); break; }
-            }
-        }
-        void DrawTouchControls()
-        {
-            if (Phase != GamePhase.Playing) return;
-            bool hasFingers = Input.touchCount > 0;
-            Vector2 move = Vector2.zero;
-            for (int i = 0; i < DirectionButtons.Length; i++)
-                if (GUI.RepeatButton(DirectionRect(i), DirectionLabels[i])) move += Directions[i];
-            player.MobileMove = hasFingers ? Vector2.zero : move.normalized;
-            player.MobileSprint = GUI.RepeatButton(RunButton, "RUN") && !hasFingers;
-            if (GUI.Button(UseButton, "USE") && !hasFingers) player.UseNearest();
-            if (Closest(player.transform.position, InteractionRadius) is FridgeStation && Held == null)
-            {
-                if (GUI.Button(IngredientButton(0), "VEG") && !hasFingers) TryTakeFromFridge(IngredientType.Vegetable);
-                if (GUI.Button(IngredientButton(1), "CHEESE") && !hasFingers) TryTakeFromFridge(IngredientType.Cheese);
-                if (GUI.Button(IngredientButton(2), "MEAT") && !hasFingers) TryTakeFromFridge(IngredientType.Meat);
-            }
         }
 
         void DrawModal(string modalTitle, string text, string action, Action callback)
@@ -762,10 +739,20 @@ namespace YesChef
             bool titleScreen = Phase == GamePhase.Instructions && splashTexture != null;
             if (titleScreen) DrawCoverTexture(splashTexture);
             GUI.color = titleScreen ? new Color(1, 1, 1, .62f) : Color.white; GUI.DrawTexture(new Rect(0, 0, ViewWidth, ViewHeight), panelTexture); GUI.color = Color.white;
-            float w = Mathf.Min(720, ViewWidth - 32); float h = Mathf.Min(firstSession && Phase == GamePhase.Instructions ? 540 : 410, ViewHeight - 32);
-            float x = titleScreen && ViewWidth > 1100 ? Mathf.Max(28, ViewWidth * .06f) : (ViewWidth - w) / 2; Rect r = new Rect(x, (ViewHeight - h) / 2, w, h); GUI.Box(r, GUIContent.none);
+            bool mobile = ActiveControlScheme == ControlScheme.Touch;
+            Rect r = ModalBox(titleScreen, mobile);
+            float w = r.width, h = r.height;
+            if (mobile) Block(r, Ink); else GUI.Box(r, GUIContent.none);
             GUI.color = new Color(1f, .78f, .2f); GUI.DrawTexture(new Rect(r.x, r.y, w, 6), Texture2D.whiteTexture); GUI.color = Color.white;
             GUI.Label(new Rect(r.x + 25, r.y + 26, w - 50, 52), modalTitle, title);
+            if (mobile)
+            {
+                EnsureTouchStyles();
+                GUI.Label(new Rect(r.x + 28, r.y + 83, w - 56, h - 195), text, touchModalBody);
+                Plate(TouchMenuButton(r, false), Gold, action, true);
+                Plate(TouchMenuButton(r, true), Cool, Phase == GamePhase.Instructions ? "PRACTICE" : "MAIN MENU");
+                return;
+            }
             GUI.Label(new Rect(r.x + 45, r.y + 88, w - 90, h - 175), text, centered);
             if (GUI.Button(new Rect(r.x + w / 2 - 120, r.y + h - 68, 240, 46), action, button)) callback();
             if (Phase == GamePhase.Instructions)
@@ -792,28 +779,34 @@ namespace YesChef
         public Vector2 MobileMove;
         public bool MobileSprint;
         public string StatusText => statusUntil > Time.unscaledTime ? status : null;
+        TrailRenderer trail;
         CharacterController controller; GameObject heldVisual; string status; float statusUntil; Vector3 smoothVelocity; Vector3 movement;
         void Awake()
         {
             var oldCollider = GetComponent<Collider>(); if (oldCollider != null) Destroy(oldCollider); controller = gameObject.AddComponent<CharacterController>(); controller.height = 2; controller.radius = .45f;
-            var trail = gameObject.AddComponent<TrailRenderer>(); trail.time = .22f; trail.startWidth = .32f; trail.endWidth = 0; trail.startColor = new Color(1f, .25f, .62f, .6f); trail.endColor = new Color(1f, .7f, .2f, 0); trail.minVertexDistance = .08f; var shader = Shader.Find("Sprites/Default"); if (shader != null) trail.material = new Material(shader);
+            trail = gameObject.AddComponent<TrailRenderer>(); trail.emitting = false; trail.time = .22f; trail.startWidth = .32f; trail.endWidth = 0; trail.startColor = new Color(1f, .25f, .62f, .6f); trail.endColor = new Color(1f, .7f, .2f, 0); trail.minVertexDistance = .08f; var shader = Shader.Find("Sprites/Default"); if (shader != null) trail.material = new Material(shader);
         }
         void Update()
         {
             var game = YesChefGame.Instance; if (game == null || game.Phase != GamePhase.Playing || controller == null) return;
-            YesChefGame.ReadTouchMovement(out Vector2 touchMove, out bool touchSprint);
-            Vector2 virtualMove = Input.touchCount > 0 ? touchMove : MobileMove;
-            Vector3 input = new Vector3(Input.GetAxisRaw("Horizontal") + virtualMove.x, 0, Input.GetAxisRaw("Vertical") + virtualMove.y); input = Vector3.ClampMagnitude(input, 1f);
-            bool sprinting = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift) || Input.GetKey(KeyCode.JoystickButton4) || MobileSprint || touchSprint;
+            var desktopMove = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
+            Vector2 move = game.ActiveControlScheme == ControlScheme.Touch ? MobileMove : desktopMove;
+            Vector3 input = Vector3.ClampMagnitude(new Vector3(move.x, 0, move.y), 1f);
+            bool sprinting = game.ActiveControlScheme == ControlScheme.Touch ? MobileSprint :
+                Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift) || Input.GetKey(KeyCode.JoystickButton4);
             float activeSpeed = Speed * (sprinting ? 1.38f : 1f);
-            movement = Vector3.SmoothDamp(movement, input * activeSpeed, ref smoothVelocity, input.sqrMagnitude > .01f ? .07f : .1f, activeSpeed * 4f, Time.deltaTime); controller.SimpleMove(movement);
+            movement = Vector3.SmoothDamp(movement, input * activeSpeed, ref smoothVelocity, input.sqrMagnitude > .01f ? .055f : .047f, activeSpeed * 9f, Time.deltaTime);
+            controller.SimpleMove(movement);
+            if (trail != null) trail.emitting = sprinting && movement.sqrMagnitude > 1f;
             if (input.sqrMagnitude > .08f) transform.forward = Vector3.Slerp(transform.forward, input.normalized, Time.deltaTime * 14);
             if (heldVisual != null) heldVisual.transform.localPosition = new Vector3(0, .9f + Mathf.Sin(Time.time * 6f) * .08f, .75f);
             if (Input.GetKeyDown(KeyCode.E) || Input.GetKeyDown(KeyCode.JoystickButton0)) UseNearest();
+            game.ResolveBufferedTouchAction();
         }
         public void UseNearest() { var game = YesChefGame.Instance; if (game == null || game.Phase != GamePhase.Playing) return; var target = game.Closest(transform.position, YesChefGame.InteractionRadius); if (target != null) target.Interact(this, game); else Notify("Move closer to a station or character"); }
+        public void StopMotion() { movement = smoothVelocity = Vector3.zero; if (trail != null) { trail.emitting = false; trail.Clear(); } }
         public void Notify(string message) { status = message; statusUntil = Time.unscaledTime + 2.6f; }
-        public void ResetPlayer() { controller.enabled = false; transform.position = new Vector3(0, 1.1f, -2.5f); movement = smoothVelocity = Vector3.zero; MobileMove = Vector2.zero; MobileSprint = false; controller.enabled = true; }
+        public void ResetPlayer() { controller.enabled = false; transform.position = new Vector3(0, 1.1f, -2.5f); StopMotion(); status = null; statusUntil = 0; MobileMove = Vector2.zero; MobileSprint = false; controller.enabled = true; }
         public void SetHeldVisual(Ingredient ingredient)
         {
             if (heldVisual != null) Destroy(heldVisual); if (ingredient == null) return;
@@ -917,10 +910,10 @@ namespace YesChef
         protected override void Update()
         {
             base.Update();
-            var game = YesChefGame.Instance; var chef = FindFirstObjectByType<PlayerController>(); if (game == null || chef == null || game.Phase != GamePhase.Playing || game.Held != null || Vector3.Distance(transform.position, chef.transform.position) > YesChefGame.InteractionRadius) return;
-            if (Input.GetKeyDown(KeyCode.Alpha1) || Input.GetKeyDown(KeyCode.JoystickButton2)) game.SetHeld(new Ingredient(IngredientType.Vegetable));
-            else if (Input.GetKeyDown(KeyCode.Alpha2) || Input.GetKeyDown(KeyCode.JoystickButton3)) game.SetHeld(new Ingredient(IngredientType.Cheese));
-            else if (Input.GetKeyDown(KeyCode.Alpha3) || Input.GetKeyDown(KeyCode.JoystickButton1)) game.SetHeld(new Ingredient(IngredientType.Meat));
+            var game = YesChefGame.Instance; if (game == null || !game.CanChooseIngredient || game.Phase != GamePhase.Playing) return;
+            if (Input.GetKeyDown(KeyCode.Alpha1) || Input.GetKeyDown(KeyCode.JoystickButton2)) game.TryTakeFromFridge(IngredientType.Vegetable);
+            else if (Input.GetKeyDown(KeyCode.Alpha2) || Input.GetKeyDown(KeyCode.JoystickButton3)) game.TryTakeFromFridge(IngredientType.Cheese);
+            else if (Input.GetKeyDown(KeyCode.Alpha3) || Input.GetKeyDown(KeyCode.JoystickButton1)) game.TryTakeFromFridge(IngredientType.Meat);
         }
     }
 
